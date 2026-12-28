@@ -683,11 +683,38 @@ static inline bool is_plain_copy(pco_instr *instr)
           !pco_ref_has_mods_set(instr->src[0]);
 }
 
+/** Whether pixel outputs can be read after an instruction instead of before. */
+static bool keeps_pixouts(pco_instr *instr)
+{
+   switch (instr->op) {
+   case PCO_OP_MOV:
+   case PCO_OP_MBYP:
+   case PCO_OP_MOVI32:
+   case PCO_OP_COMP:
+   case PCO_OP_VEC:
+   case PCO_OP_UNPCK:
+   case PCO_OP_FADD:
+   case PCO_OP_FMUL:
+   case PCO_OP_FMAD:
+      break;
+
+   default:
+      return false;
+   }
+
+   pco_foreach_instr_dest (pdest, instr) {
+      if (!pco_ref_is_ssa(*pdest))
+         return false;
+   }
+
+   return true;
+}
+
 /**
  * \brief Makes (un)packs access pixel outputs directly.
  *
- * Only handles copies that are next to the (un)pack, so that no other pixel
- * output access or feedback instruction is crossed.
+ * Reads are only moved across instructions that don't write pixel outputs or
+ * give feedback, writes are only moved to the instruction before them.
  *
  * \param[in,out] shader PCO shader.
  * \return True if the pass made progress.
@@ -723,6 +750,11 @@ bool pco_opt_pixout(pco_shader *shader)
          if (is_pixout(src) && pco_ref_is_ssa(dest) && uses[dest.val] == 1) {
             /* temp = pixout; ... = unpck(temp) */
             pco_instr *next = pco_next_instr(instr);
+            while (next && next->parent_block == instr->parent_block &&
+                   !reads_ssa(next, dest.val) && keeps_pixouts(next)) {
+               next = pco_next_instr(next);
+            }
+
             if (!next || next->parent_block != instr->parent_block ||
                 next->op != PCO_OP_UNPCK || !pco_ref_is_ssa(next->src[0]) ||
                 next->src[0].val != dest.val ||
