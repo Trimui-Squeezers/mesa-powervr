@@ -1814,6 +1814,7 @@ bool pco_cf(pco_shader *shader);
 bool pco_dce(pco_shader *shader);
 bool pco_nir_push_ubos(nir_shader *shader, pco_common_data *common);
 bool pco_fold_sat(pco_shader *shader);
+bool pco_remat_coords(pco_shader *shader);
 bool pco_opt_pixout(pco_shader *shader);
 bool pco_opt_sop(pco_shader *shader);
 bool pco_pair_alu(pco_shader *shader);

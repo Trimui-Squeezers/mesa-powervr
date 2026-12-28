@@ -389,6 +389,140 @@ static bool fit_srcs(pco_func *func, pco_block *block)
    return progress;
 }
 
+/** A two component texture coordinate that can be calculated in place. */
+static bool is_coord_vec(pco_instr *instr)
+{
+   if (instr->op != PCO_OP_VEC || instr->num_srcs != 2 ||
+       !pco_ref_is_ssa(instr->dest[0]) ||
+       pco_instr_get_exec_cnd(instr) != PCO_EXEC_CND_E1_ZX) {
+      return false;
+   }
+
+   pco_foreach_instr_src (psrc, instr) {
+      if (!pco_ref_is_scalar(*psrc) || pco_ref_has_mods_set(*psrc) ||
+          (!pco_ref_is_ssa(*psrc) && !is_ro_reg(*psrc))) {
+         return false;
+      }
+   }
+
+   return true;
+}
+
+/**
+ * \brief Calculates texture coordinates again for every sample.
+ *
+ * The coordinates have to be in consecutive registers. When a shader samples a
+ * grid, X and Y offsets are shared by several samples, so each pair has to be
+ * copied together. An instruction group can do two additions instead of two
+ * copies, so calculating the shared values up front doesn't save anything.
+ *
+ * \param[in,out] shader PCO shader.
+ * \return True if the pass made progress.
+ */
+bool pco_remat_coords(pco_shader *shader)
+{
+   bool progress = false;
+
+   if (PCO_DEBUG(NO_PAIR))
+      return false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      unsigned num_ssa = func->next_ssa;
+      unsigned *uses = rzalloc_array_size(NULL, sizeof(*uses), num_ssa);
+      unsigned *vec_uses = rzalloc_array_size(uses, sizeof(*uses), num_ssa);
+      bool *not_coords = rzalloc_array_size(uses, sizeof(bool), num_ssa);
+      pco_instr **writes = rzalloc_array_size(uses, sizeof(*writes), num_ssa);
+
+      pco_foreach_instr_in_func (instr, func) {
+         pco_foreach_instr_src_ssa (psrc, instr) {
+            ++uses[psrc->val];
+            if (instr->op != PCO_OP_SMP)
+               not_coords[psrc->val] = true;
+         }
+
+         pco_foreach_phi_src_in_instr (phi_src, instr) {
+            if (pco_ref_is_ssa(phi_src->ref)) {
+               ++uses[phi_src->ref.val];
+               not_coords[phi_src->ref.val] = true;
+            }
+         }
+
+         pco_foreach_instr_dest_ssa (pdest, instr) {
+            writes[pdest->val] = instr;
+         }
+      }
+
+      pco_foreach_vreg_ssa_if_in_func (pif, func) {
+         if (pco_ref_is_ssa(pif->cond))
+            ++uses[pif->cond.val];
+      }
+
+      pco_foreach_instr_in_func (instr, func) {
+         if (!is_coord_vec(instr) || not_coords[instr->dest[0].val])
+            continue;
+
+         pco_foreach_instr_src_ssa (psrc, instr) {
+            ++vec_uses[psrc->val];
+         }
+      }
+
+      pco_foreach_instr_in_func_safe (instr, func) {
+         if (!is_coord_vec(instr) || not_coords[instr->dest[0].val])
+            continue;
+
+         /* Values that are not used for anything else are worth it. */
+         pco_instr *defs[2] = { NULL, NULL };
+         bool any = false;
+         pco_foreach_instr_src_ssa (psrc, instr) {
+            pco_instr *def = writes[psrc->val];
+            if (def && can_pair(def) && def->op != PCO_OP_FMAD_POS &&
+                def->parent_block == instr->parent_block &&
+                uses[psrc->val] > 1 && uses[psrc->val] == vec_uses[psrc->val]) {
+               defs[psrc - instr->src] = def;
+               any = true;
+            }
+         }
+
+         if (!any)
+            continue;
+
+         pco_builder b =
+            pco_builder_create(func, pco_cursor_before_instr(instr));
+
+         for (unsigned s = 0; s < 2; ++s) {
+            pco_ref src = instr->src[s];
+            pco_instr *def = defs[s];
+            struct mad_srcs mad;
+
+            /* Already calculated just for this sample. */
+            if (!def && pco_ref_is_ssa(src) && uses[src.val] == 1)
+               continue;
+
+            pco_ref val = pco_ref_new_ssa32(func);
+            if (def && to_mad(def, &mad)) {
+               pco_fmad(&b,
+                        val,
+                        mad.src[0],
+                        mad.src[1],
+                        mad.src[2],
+                        .sat = mad.sat);
+            } else {
+               /* A copy that can share a group. */
+               pco_fadd(&b, val, src, pco_nzero);
+            }
+
+            instr->src[s] = val;
+         }
+
+         progress = true;
+      }
+
+      ralloc_free(uses);
+   }
+
+   return progress;
+}
+
 /**
  * \brief Pairs independent float ALU instructions.
  *

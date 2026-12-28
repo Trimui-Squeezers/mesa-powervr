@@ -56,6 +56,13 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
       PCO_PASS(sop, shader, pco_dce);
    }
 
+   bool remat = false;
+   PCO_PASS(remat, shader, pco_remat_coords);
+   while (remat) {
+      remat = false;
+      PCO_PASS(remat, shader, pco_dce);
+   }
+
    PCO_PASS(_, shader, pco_opt_pixout);
    PCO_PASS(_, shader, pco_fold_sat);
    PCO_PASS(_, shader, pco_pair_alu);
