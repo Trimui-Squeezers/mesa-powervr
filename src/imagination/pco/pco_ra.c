@@ -1133,6 +1133,23 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    return true;
 }
 
+/* Measured on GE8300: a shader gets slower with the 9th and 17th temp. */
+#define PCO_RA_TEMP_BLOCK_SIZE 8U
+
+/** Returns the size of the widest value, which has to fit in the temps. */
+static unsigned pco_ra_max_chans(pco_func *func)
+{
+   unsigned max_chans = 0;
+
+   pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_dest_ssa (pdest, instr) {
+         max_chans = MAX2(max_chans, pco_ref_get_chans(*pdest));
+      }
+   }
+
+   return max_chans;
+}
+
 /**
  * \brief Register allocation pass.
  *
@@ -1198,6 +1215,26 @@ bool pco_ra(pco_shader *shader)
          ctx.allocable_temps = max_temps;
       }
       progress |= preproc_vecs(func);
+
+      /* Temps are reserved in blocks, and fewer of them allow for more
+       * instances in flight, so try with as few blocks as possible.
+       */
+      if (ctx.state == PCO_RA_CTX_STATE_OPTIMAL && !PCO_DEBUG(RA_FORCE_SPILL)) {
+         for (unsigned temps = MAX2(pco_ra_max_chans(func), 1);
+              temps < opt_temps && ctx.state == PCO_RA_CTX_STATE_OPTIMAL;
+              ++temps) {
+            temps = ALIGN_POT(temps, PCO_RA_TEMP_BLOCK_SIZE);
+            if (temps >= opt_temps)
+               break;
+
+            ctx.allocable_temps = temps;
+            progress |= pco_ra_func(func, &ctx);
+         }
+
+         if (ctx.state == PCO_RA_CTX_STATE_OPTIMAL)
+            ctx.allocable_temps = opt_temps;
+      }
+
       while (ctx.state != PCO_RA_CTX_STATE_DONE) {
          progress |= pco_ra_func(func, &ctx);
          if (ctx.state == PCO_RA_CTX_STATE_OPTIMAL) {
