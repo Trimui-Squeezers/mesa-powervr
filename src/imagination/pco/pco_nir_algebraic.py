@@ -84,8 +84,15 @@ for op0, var0 in (('flt', 0), ('flt', 1), ('fge', 0), ('fge', 1)):
       search1 = (op1, 'c', '#d') if var1 == 0 else (op1, '#d', 'c')
       cmp0 = (op0, 'a', 'b') if var0 == 0 else (op0, 'b', 'a')
       cmp1 = (op1, 'c', 'd') if var1 == 0 else (op1, 'd', 'c')
-      split_select.append((('bcsel@32', ('iand', search0, search1), 'e', 'f'),
+      split_select.append((('bcsel@32', ('iand(is_used_once)', search0, search1), 'e', 'f'),
                            ('bcsel', cmp0, ('bcsel', cmp1, 'e', 'f'), 'f')))
+
+# If there are several selects, only do one of the comparisons for each of them.
+for op0, var0 in (('flt', 0), ('flt', 1), ('fge', 0), ('fge', 1)):
+   search0 = (op0, 'a', '#b') if var0 == 0 else (op0, '#b', 'a')
+   cmp0 = (op0, 'a', 'b') if var0 == 0 else (op0, 'b', 'a')
+   split_select.append((('iand', search0, ('flt', 0.0, 'c@32')),
+                        ('flt', 0.0, ('bcsel', cmp0, 'c', 0.0))))
 
 lower_algebraic_late.extend(split_select)
 

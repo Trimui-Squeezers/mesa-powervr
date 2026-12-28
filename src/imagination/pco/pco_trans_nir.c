@@ -3773,42 +3773,19 @@ static inline bool can_subtract(double val)
    return isfinite(val) && fabs(val) >= 0x1p-100;
 }
 
-/**
- * \brief Translates a select along with the comparison it depends on.
- *
- * \param[in,out] tctx Translation context.
- * \param[in] alu The NIR select.
- * \param[in] dest Instruction destination.
- * \param[in] src1 Source for when the comparison is true.
- * \param[in] src2 Source for when the comparison is false.
- * \return The translated PCO instruction, or NULL if it can't be done.
- */
-static pco_instr *trans_cmp_sel(trans_ctx *tctx,
-                                nir_alu_instr *alu,
-                                pco_ref dest,
-                                pco_ref src1,
-                                pco_ref src2)
+static bool is_zero(const nir_alu_src *src)
 {
-   nir_alu_instr *cmp = nir_src_as_alu(alu->src[0].src);
-   if (!cmp || (cmp->op != nir_op_flt && cmp->op != nir_op_fge) ||
-       cmp->def.num_components != 1 || alu->def.num_components != 1 ||
-       alu->def.bit_size != 32 || nir_src_bit_size(cmp->src[0].src) != 32)
-      return NULL;
+   return nir_src_is_const(src->src) &&
+          !nir_src_comp_as_uint(src->src, src->swizzle[0]);
+}
 
-   /* Otherwise the comparison is needed on its own anyway. */
-   nir_foreach_use_including_if (use, &cmp->def) {
-      if (nir_src_is_if(use))
-         return NULL;
-
-      nir_instr *parent = nir_src_use_instr(use);
-      if (parent->type != nir_instr_type_alu)
-         return NULL;
-
-      nir_alu_instr *user = nir_instr_as_alu(parent);
-      if (user->op != nir_op_bcsel || use != &user->src[0].src)
-         return NULL;
-   }
-
+/** Compares with a constant and selects, see trans_cmp_sel(). */
+static pco_instr *trans_cmp_const_sel(trans_ctx *tctx,
+                                      nir_alu_instr *cmp,
+                                      pco_ref dest,
+                                      pco_ref src1,
+                                      pco_ref src2)
+{
    unsigned c = nir_src_is_const(cmp->src[0].src) ? 0 : 1;
    if (!nir_src_is_const(cmp->src[c].src) ||
        nir_src_is_const(cmp->src[!c].src))
@@ -3845,6 +3822,72 @@ static pco_instr *trans_cmp_sel(trans_ctx *tctx,
                         src1,
                         src2,
                         .tst_op_main = tst_op_main);
+}
+
+/**
+ * \brief Translates a select along with the comparison it depends on.
+ *
+ * \param[in,out] tctx Translation context.
+ * \param[in] alu The NIR select.
+ * \param[in] dest Instruction destination.
+ * \param[in] src1 Source for when the comparison is true.
+ * \param[in] src2 Source for when the comparison is false.
+ * \return The translated PCO instruction, or NULL if it can't be done.
+ */
+static pco_instr *trans_cmp_sel(trans_ctx *tctx,
+                                nir_alu_instr *alu,
+                                pco_ref dest,
+                                pco_ref src1,
+                                pco_ref src2)
+{
+   nir_alu_instr *cmp = nir_src_as_alu(alu->src[0].src);
+   if (!cmp || (cmp->op != nir_op_flt && cmp->op != nir_op_fge) ||
+       cmp->def.num_components != 1 || alu->def.num_components != 1 ||
+       alu->def.bit_size != 32 || nir_src_bit_size(cmp->src[0].src) != 32)
+      return NULL;
+
+   /* Otherwise the comparison is needed on its own anyway. */
+   nir_foreach_use_including_if (use, &cmp->def) {
+      if (nir_src_is_if(use))
+         return NULL;
+
+      nir_instr *parent = nir_src_use_instr(use);
+      if (parent->type != nir_instr_type_alu)
+         return NULL;
+
+      nir_alu_instr *user = nir_instr_as_alu(parent);
+      if (user->op != nir_op_bcsel || use != &user->src[0].src)
+         return NULL;
+   }
+
+   pco_instr *instr = trans_cmp_const_sel(tctx, cmp, dest, src1, src2);
+   if (instr)
+      return instr;
+
+   /* One of the choices can be zero for free. */
+   bool zero1 = is_zero(&alu->src[1]);
+   if (!zero1 && !is_zero(&alu->src[2]))
+      return NULL;
+
+   pco_ref cmp0 = pco_ref_nir_alu_src_t(cmp, 0, tctx);
+   pco_ref cmp1 = pco_ref_nir_alu_src_t(cmp, 1, tctx);
+   enum pco_tst_op_main tst_op_main = to_tst_op_main(cmp->op);
+   enum pco_tst_type_main tst_type_main = to_tst_type_main(cmp->op, cmp0);
+
+   return zero1 ? pco_cmp_selz(&tctx->b,
+                               dest,
+                               cmp0,
+                               cmp1,
+                               src2,
+                               .tst_op_main = tst_op_main,
+                               .tst_type_main = tst_type_main)
+                : pco_cmp_sel(&tctx->b,
+                              dest,
+                              cmp0,
+                              cmp1,
+                              src1,
+                              .tst_op_main = tst_op_main,
+                              .tst_type_main = tst_type_main);
 }
 
 /**

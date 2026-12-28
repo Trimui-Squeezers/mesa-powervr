@@ -349,9 +349,76 @@ static bool make_plain(struct sop_src *src)
    return true;
 }
 
-/** Gives both sources of a pair the same factor and clamping. */
-static bool unify(struct sop_src *s0, struct sop_src *s1)
+/** Whether clamping a value makes no difference. */
+static bool is_clamped(struct sop_ctx *ctx, pco_ref ref, unsigned depth)
 {
+   if (depth > 4 || pco_ref_has_mods_set(ref))
+      return false;
+
+   if (pco_refs_are_equal(ref, pco_zero, false) ||
+       pco_refs_are_equal(ref, pco_fone, false))
+      return true;
+
+   ref = resolve(ctx, ref);
+
+   /* Immediates that have been moved to shared registers. */
+   if (pco_ref_is_reg(ref) &&
+       pco_ref_get_reg_class(ref) == PCO_REG_CLASS_SHARED) {
+      const pco_common_data *common = &ctx->func->parent_shader->data.common;
+      unsigned reg = pco_ref_get_reg_index(ref);
+      if (pco_ref_has_mods_set(ref) || reg < common->imm_consts.start ||
+          reg >= common->imm_consts.start + common->imm_consts.count)
+         return false;
+
+      float val = uif(common->imm_data[reg - common->imm_consts.start]);
+      return val >= 0.0f && val <= 1.0f;
+   }
+
+   pco_instr *def = get_def(ctx, ref);
+   if (!def || pco_ref_has_mods_set(ref) || !pco_instr_has_rpt(def) ||
+       !pco_instr_has_exec_cnd(def) || !is_simple(def))
+      return false;
+
+   switch (def->op) {
+   case PCO_OP_MOV:
+      return is_clamped(ctx, def->src[0], depth + 1);
+
+   case PCO_OP_MOVI32: {
+      float val = uif(pco_ref_get_imm(def->src[0]));
+      return val >= 0.0f && val <= 1.0f;
+   }
+
+   case PCO_OP_FADD:
+   case PCO_OP_FMUL:
+   case PCO_OP_FMAD:
+      return pco_instr_get_sat(def);
+
+   case PCO_OP_BCSEL:
+   case PCO_OP_CSEL:
+      return is_clamped(ctx, def->src[1], depth + 1) &&
+             is_clamped(ctx, def->src[2], depth + 1);
+
+   case PCO_OP_CMP_SEL:
+   case PCO_OP_CMP_SELZ:
+      return is_clamped(ctx, def->src[2], depth + 1);
+
+   case PCO_OP_FADD_CSEL:
+      return is_clamped(ctx, def->src[2], depth + 1) &&
+             is_clamped(ctx, def->src[3], depth + 1);
+
+   default:
+      return false;
+   }
+}
+
+/** Gives both sources of a pair the same factor and clamping. */
+static bool unify(struct sop_ctx *ctx, struct sop_src *s0, struct sop_src *s1)
+{
+   if (s0->sat && !s1->sat)
+      s1->sat = is_clamped(ctx, s1->a, 0);
+   else if (s1->sat && !s0->sat)
+      s0->sat = is_clamped(ctx, s0->a, 0);
+
    bool has_m0 = !pco_ref_is_null(s0->m);
    bool has_m1 = !pco_ref_is_null(s1->m);
 
@@ -451,7 +518,7 @@ static bool lower_pack(struct sop_ctx *ctx, pco_instr *mov, pco_instr *pck)
       }
    }
 
-   if (!unify(&src[0], &src[1]))
+   if (!unify(ctx, &src[0], &src[1]))
       return false;
 
    bool alpha_factor = false;
@@ -468,10 +535,10 @@ static bool lower_pack(struct sop_ctx *ctx, pco_instr *mov, pco_instr *pck)
                                     .a = alpha[0],
                                     .m = pco_ref_null() };
          split_sat(ctx, &src[3]);
-         if (!unify(&src[2], &src[3]))
+         if (!unify(ctx, &src[2], &src[3]))
             return false;
       }
-   } else if (!unify(&src[2], &src[3])) {
+   } else if (!unify(ctx, &src[2], &src[3])) {
       return false;
    }
 
@@ -558,7 +625,7 @@ static bool lower_f16_pack(struct sop_ctx *ctx, pco_instr *mov, pco_instr *pck)
          make_plain(&src[c]);
    }
 
-   if (!unify(&src[0], &src[1]))
+   if (!unify(ctx, &src[0], &src[1]))
       return false;
 
    pco_builder b = pco_builder_create(ctx->func, pco_cursor_before_instr(mov));

@@ -304,6 +304,8 @@ static bool can_reorder(pco_instr *instr)
    case PCO_OP_SCMP:
    case PCO_OP_BCSEL:
    case PCO_OP_CSEL:
+   case PCO_OP_CMP_SEL:
+   case PCO_OP_CMP_SELZ:
    case PCO_OP_FADD_CSEL:
    case PCO_OP_LOGICAL:
    case PCO_OP_MBYP:

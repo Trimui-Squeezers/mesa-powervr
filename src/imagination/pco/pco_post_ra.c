@@ -110,6 +110,8 @@ static bool is_transparent(pco_instr *instr)
    case PCO_OP_MIN:
    case PCO_OP_MAX:
    case PCO_OP_CSEL:
+   case PCO_OP_CMP_SEL:
+   case PCO_OP_CMP_SELZ:
    case PCO_OP_FADD_CSEL:
       return true;
 
