@@ -1818,6 +1818,10 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
       job->process_empty_tiles = render_pass_info->process_empty_tiles;
    }
 
+   /* The next render loads all the tiles from the scratch buffer. */
+   if (sub_cmd->barrier_store)
+      job->process_empty_tiles = true;
+
    if (!hw_render->requires_frag_pr) {
       memcpy(job->pr_pbe_reg_words,
              job->pbe_reg_words,
@@ -1873,7 +1877,7 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
             ds_plane->mip_levels[ds_iview->vk.base_mip_level].pitch;
          const bool render_area_is_tile_aligned =
             pvr_is_render_area_tile_aligned(cmd_buffer, ds_iview);
-         bool store_was_optimised_out = false;
+         bool ds_clear_store = false;
          bool d_store = false, s_store = false;
          bool d_load = false, s_load = false;
 
@@ -1938,18 +1942,25 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
 
                d_store = true;
 
-               if (hw_render->depth_store && render_area_is_tile_aligned &&
+               /* Memory already has the contents of an unmodified attachment,
+                * also outside of the render area.
+                */
+               if (hw_render->depth_store &&
                    !(sub_cmd->modifies_depth || depth_init_is_clear)) {
                   d_store = false;
-                  store_was_optimised_out = true;
                }
+
+               ds_clear_store |= d_store && depth_init_is_clear;
             }
 
             if (d_store && !render_area_is_tile_aligned) {
                d_load = true;
             } else if (hw_render->depth_init == VK_ATTACHMENT_LOAD_OP_LOAD) {
                enum pvr_depth_stencil_usage depth_usage = sub_cmd->depth_usage;
-               d_load = (depth_usage != PVR_DEPTH_STENCIL_USAGE_NEVER);
+               /* Not needed when nothing tests or stores it. */
+               d_load = depth_usage == PVR_DEPTH_STENCIL_USAGE_NEEDED ||
+                        (depth_usage != PVR_DEPTH_STENCIL_USAGE_NEVER &&
+                         (d_store || sub_cmd->has_depth_feedback));
             } else {
                d_load = sub_cmd->barrier_load;
             }
@@ -1962,11 +1973,15 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
 
                s_store = true;
 
-               if (hw_render->stencil_store && render_area_is_tile_aligned &&
+               /* Memory already has the contents of an unmodified attachment,
+                * also outside of the render area.
+                */
+               if (hw_render->stencil_store &&
                    !(sub_cmd->modifies_stencil || stencil_init_is_clear)) {
                   s_store = false;
-                  store_was_optimised_out = true;
                }
+
+               ds_clear_store |= s_store && stencil_init_is_clear;
             }
 
             if (s_store && !render_area_is_tile_aligned) {
@@ -1974,7 +1989,9 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
             } else if (hw_render->stencil_init == VK_ATTACHMENT_LOAD_OP_LOAD) {
                enum pvr_depth_stencil_usage stencil_usage =
                   sub_cmd->stencil_usage;
-               s_load = (stencil_usage != PVR_DEPTH_STENCIL_USAGE_NEVER);
+               s_load = stencil_usage == PVR_DEPTH_STENCIL_USAGE_NEEDED ||
+                        (stencil_usage != PVR_DEPTH_STENCIL_USAGE_NEVER &&
+                         (s_store || sub_cmd->has_depth_feedback));
             } else {
                s_load = sub_cmd->barrier_load;
             }
@@ -2004,12 +2021,14 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                job->ds.load.s = true;
          }
 
-         if (pvr_ds_attachment_requires_zls(&job->ds) ||
-             store_was_optimised_out) {
+         /* An empty tile only changes the attachment when that is cleared. */
+         if (ds_clear_store)
             job->process_empty_tiles = true;
-         }
 
          if (pvr_sub_cmd_gfx_requires_ds_subtile_alignment(dev_info, job)) {
+            /* The temporary copy has to be complete. */
+            job->process_empty_tiles = true;
+
             result = pvr_sub_cmd_gfx_align_ds_subtiles(cmd_buffer, sub_cmd);
             if (result != VK_SUCCESS)
                return result;
@@ -3712,14 +3731,20 @@ pvr_perform_start_of_render_clears(struct pvr_cmd_buffer *cmd_buffer,
 
    info->enable_bg_tag = !!hw_render->color_init_count;
 
-   /* If we're not using index list for all clears/loads then we need to run
-    * the background object on empty tiles.
+   /* Clears that aren't done with an index list need the background object on
+    * empty tiles too. Loads don't: the attachment already has the contents of
+    * a tile that nothing is drawn to.
     */
-   if (hw_render->color_init_count &&
-       index_list_clear_mask != ((1u << hw_render->color_init_count) - 1u)) {
-      info->process_empty_tiles = true;
-   } else {
-      info->process_empty_tiles = false;
+   info->process_empty_tiles = false;
+   for (uint32_t i = 0; i < hw_render->color_init_count; i++) {
+      if (index_list_clear_mask & BITFIELD_BIT(i))
+         continue;
+
+      if (hw_render->color_init[i].op == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+          (pass && pass->multiview_enabled)) {
+         info->process_empty_tiles = true;
+         break;
+      }
    }
 
    if (hw_render->ds_attach_idx != VK_ATTACHMENT_UNUSED) {
