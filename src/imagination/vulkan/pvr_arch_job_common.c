@@ -112,12 +112,30 @@ void pvr_arch_pbe_pack_state(
       return;
    }
 
+   /* The tile writer rotates around the last line or column inside of the clip
+    * rectangle, not around the one of the surface.
+    */
+   pvr_dev_addr_t addr = surface_params->addr;
+   if (surface_params->rotation) {
+      assert(surface_params->mem_layout == PVR_MEMLAYOUT_LINEAR);
+
+      if (surface_params->rotation == 1) {
+         addr.addr +=
+            (surface_params->height - 1 - render_params->max_y_clip) * 4;
+      } else {
+         assert(surface_params->rotation == 3);
+         addr.addr +=
+            (uint64_t)(surface_params->width - 1 - render_params->max_x_clip) *
+            surface_params->stride * 4;
+      }
+   }
+
    pvr_csb_pack (&pbe_cs_words[0], PBESTATE_STATE_WORD0, state) {
-      state.address_low = surface_params->addr;
+      state.address_low = addr;
    }
 
    pvr_csb_pack (&pbe_cs_words[1], PBESTATE_STATE_WORD1, state) {
-      state.address_high = surface_params->addr;
+      state.address_high = addr;
 
       state.source_format = surface_params->source_format;
 
@@ -156,8 +174,10 @@ void pvr_arch_pbe_pack_state(
          break;
       }
 
-      /* FIXME: Remove rotation and y_flip hardcoding if needed. */
-      reg.rotation = ROGUE_PBESTATE_ROTATION_TYPE_0_DEG;
+      STATIC_ASSERT(ROGUE_PBESTATE_ROTATION_TYPE_90_DEG == 1);
+      STATIC_ASSERT(ROGUE_PBESTATE_ROTATION_TYPE_270_DEG == 3);
+      reg.rotation = surface_params->rotation;
+      /* FIXME: Remove y_flip hardcoding if needed. */
       reg.y_flip = false;
 
       /* Note: Due to gamma being overridden above, anything other than

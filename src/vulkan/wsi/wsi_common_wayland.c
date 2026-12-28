@@ -59,6 +59,7 @@
 #include <util/u_dynarray.h>
 #include <util/anon_file.h>
 #include <util/os_time.h>
+#include <util/u_atomic.h>
 
 #include <loader/loader_wayland_helper.h>
 
@@ -187,7 +188,15 @@ struct wsi_wl_surface {
    struct zwp_linux_dmabuf_feedback_v1 *wl_dmabuf_feedback;
    struct dmabuf_feedback dmabuf_feedback, pending_dmabuf_feedback;
    struct vk_instance *instance;
+
+   /* The buffer transform the surface has, -1 if we don't know. */
+   int32_t buffer_transform;
 };
+
+/* Whether a surface of this process got a buffer transform from us. If not,
+ * leave alone what the application may have set itself.
+ */
+static bool wsi_wl_transform_used;
 
 struct wsi_wl_swapchain {
    struct wsi_swapchain base;
@@ -201,6 +210,10 @@ struct wsi_wl_swapchain {
    struct wl_callback *frame;
 
    VkExtent2D extent;
+   /* The buffers are rotated like this, WL_OUTPUT_TRANSFORM_NORMAL, _90 or
+    * _270. The extent is the one before the rotation.
+    */
+   enum wl_output_transform transform;
    VkFormat vk_format;
    enum wsi_wl_buffer_type buffer_type;
    uint32_t drm_format;
@@ -2632,6 +2645,7 @@ wsi_CreateWaylandSurfaceKHR(VkInstance _instance,
    surface->surface = pCreateInfo->surface;
 
    wsi_wl_surface->instance = instance;
+   wsi_wl_surface->buffer_transform = -1;
 
    *pSurface = VkIcdSurfaceBase_to_handle(&surface->base);
 
@@ -3414,12 +3428,22 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
                                                         (uint32_t)(release_point & 0xffffffff));
    }
 
+   if (wsi_wl_surface->buffer_transform != chain->transform &&
+       (p_atomic_read(&wsi_wl_transform_used) ||
+        chain->transform != WL_OUTPUT_TRANSFORM_NORMAL)) {
+      p_atomic_set(&wsi_wl_transform_used, true);
+      wl_surface_set_buffer_transform(wsi_wl_surface->wayland_surface.wrapper,
+                                      chain->transform);
+      wsi_wl_surface->buffer_transform = chain->transform;
+   }
+
    assert(image_index < chain->base.image_count);
    wl_surface_attach(wsi_wl_surface->wayland_surface.wrapper,
                      chain->images[image_index].wayland_buffer.buffer, 0, 0);
 
    if (wl_surface_get_version(wsi_wl_surface->wayland_surface.wrapper) >= WL_SURFACE_DAMAGE_BUFFER_SINCE_VERSION) {
-      if (damage && damage->pRectangles && damage->rectangleCount > 0) {
+      if (damage && damage->pRectangles && damage->rectangleCount > 0 &&
+          chain->transform == WL_OUTPUT_TRANSFORM_NORMAL) {
          for (unsigned i = 0; i < damage->rectangleCount; i++) {
             const VkRectLayerKHR *rect = &damage->pRectangles[i];
             assert(rect->layer == 0);
@@ -3687,10 +3711,13 @@ wsi_wl_image_init(struct wsi_wl_swapchain *chain,
                                         image->base.drm_modifier & 0xffffffff);
       }
 
+      const bool rotated = chain->transform != WL_OUTPUT_TRANSFORM_NORMAL;
       struct wl_buffer *buffer =
          zwp_linux_buffer_params_v1_create_immed(params,
-                                                 chain->extent.width,
-                                                 chain->extent.height,
+                                                 rotated ? chain->extent.height
+                                                         : chain->extent.width,
+                                                 rotated ? chain->extent.width
+                                                         : chain->extent.height,
                                                  chain->drm_format,
                                                  0);
       zwp_linux_buffer_params_v1_destroy(params);
@@ -3826,6 +3853,119 @@ wsi_wl_swapchain_destroy(struct wsi_swapchain *wsi_chain,
    return VK_SUCCESS;
 }
 
+struct wsi_wl_output_query {
+   struct wl_output *output;
+   unsigned output_count;
+   int32_t transform;
+   int32_t width, height;
+};
+
+static void
+output_query_geometry(void *data, struct wl_output *output, int32_t x,
+                      int32_t y, int32_t physical_width,
+                      int32_t physical_height, int32_t subpixel,
+                      const char *make, const char *model, int32_t transform)
+{
+   struct wsi_wl_output_query *query = data;
+
+   query->transform = transform;
+}
+
+static void
+output_query_mode(void *data, struct wl_output *output, uint32_t flags,
+                  int32_t width, int32_t height, int32_t refresh)
+{
+   struct wsi_wl_output_query *query = data;
+
+   if (flags & WL_OUTPUT_MODE_CURRENT) {
+      query->width = width;
+      query->height = height;
+   }
+}
+
+static void
+output_query_done(void *data, struct wl_output *output)
+{
+}
+
+static void
+output_query_scale(void *data, struct wl_output *output, int32_t factor)
+{
+}
+
+static const struct wl_output_listener output_query_listener = {
+   .geometry = output_query_geometry,
+   .mode = output_query_mode,
+   .done = output_query_done,
+   .scale = output_query_scale,
+};
+
+static void
+output_query_registry_global(void *data, struct wl_registry *registry,
+                             uint32_t name, const char *interface,
+                             uint32_t version)
+{
+   struct wsi_wl_output_query *query = data;
+
+   if (strcmp(interface, wl_output_interface.name) != 0)
+      return;
+
+   if (query->output_count++ == 0) {
+      query->output = wl_registry_bind(registry, name, &wl_output_interface,
+                                       MIN2(version, 2));
+      wl_output_add_listener(query->output, &output_query_listener, query);
+   }
+}
+
+static void
+output_query_registry_global_remove(void *data, struct wl_registry *registry,
+                                    uint32_t name)
+{
+}
+
+static const struct wl_registry_listener output_query_registry_listener = {
+   output_query_registry_global,
+   output_query_registry_global_remove,
+};
+
+/* The transform of the output if it's the only one, mounted sideways and as
+ * large as the swapchain. A compositor can show buffers that have the same
+ * transform without a copy. If the surface isn't fullscreen after all, the
+ * buffers are only as slow as normal ones.
+ *
+ * This uses its own connection: The application's surfaces would get events
+ * for our wl_output, too, which it may not expect.
+ */
+static enum wl_output_transform
+wsi_wl_get_output_transform(VkExtent2D extent)
+{
+   struct wsi_wl_output_query query = {0};
+   enum wl_output_transform transform = WL_OUTPUT_TRANSFORM_NORMAL;
+   struct wl_display *display = wl_display_connect(NULL);
+   if (!display)
+      return transform;
+
+   struct wl_registry *registry = wl_display_get_registry(display);
+   if (registry) {
+      wl_registry_add_listener(registry, &output_query_registry_listener,
+                               &query);
+
+      if (wl_display_roundtrip(display) >= 0 && query.output &&
+          wl_display_roundtrip(display) >= 0 && query.output_count == 1 &&
+          (query.transform == WL_OUTPUT_TRANSFORM_90 ||
+           query.transform == WL_OUTPUT_TRANSFORM_270) &&
+          query.width == extent.height && query.height == extent.width)
+         transform = query.transform;
+
+      if (query.output)
+         wl_output_destroy(query.output);
+      wl_registry_destroy(registry);
+   }
+
+   wl_display_disconnect(display);
+   return transform;
+}
+
 static VkResult
 wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
                                 VkDevice device,
@@ -3936,6 +4076,7 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    VkPresentModeKHR present_mode = wsi_swapchain_get_present_mode(wsi_device, pCreateInfo);
 
    chain->color.colorspace = pCreateInfo->imageColorSpace;
+   chain->transform = WL_OUTPUT_TRANSFORM_NORMAL;
 
    enum wsi_wl_buffer_type buffer_type;
    struct wsi_base_image_params *image_params = NULL;
@@ -3988,6 +4129,21 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
       }
       buffer_type = WSI_WL_BUFFER_NATIVE;
       image_params = &drm_image_params.base;
+
+      if (wsi_device->can_rotate_swapchain &&
+          wsi_wl_surface->display->wl_dmabuf &&
+          wsi_drm_image_needs_buffer_blit(wsi_device, &drm_image_params) ==
+             false &&
+          wl_surface_get_version(wsi_wl_surface->wayland_surface.wrapper) >=
+             WL_SURFACE_SET_BUFFER_TRANSFORM_SINCE_VERSION &&
+          wsi_device->can_rotate_swapchain(wsi_device->pdevice, pCreateInfo)) {
+         chain->transform = wsi_wl_get_output_transform(pCreateInfo->imageExtent);
+
+         if (chain->transform == WL_OUTPUT_TRANSFORM_270)
+            drm_image_params.rotation = 1;
+         else if (chain->transform == WL_OUTPUT_TRANSFORM_90)
+            drm_image_params.rotation = 3;
+      }
    }
 
    result = wsi_swapchain_init(wsi_device, &chain->base, device,

@@ -92,6 +92,12 @@ struct wsi_device {
 
    bool supports_protected[VK_ICD_WSI_PLATFORM_MAX];
 
+   /** Optional: whether the driver can rotate the images of this swapchain in
+    * memory (wsi_image_create_info::rotation).
+    */
+   bool (*can_rotate_swapchain)(VkPhysicalDevice pdevice,
+                                const VkSwapchainCreateInfoKHR *create_info);
+
    bool supports_modifiers;
    uint32_t maxImageDimension2D;
    uint32_t optimalBufferCopyRowPitchAlignment;

@@ -63,6 +63,12 @@ struct pvr_transfer_cmd_surface {
    enum pvr_memlayout mem_layout;
 
    uint32_t sample_count;
+
+   /* The image if it's a rotated one. The surface is its upright copy. */
+   const struct pvr_image *rotated_image;
+
+   /* Only for destinations, see pvr_pbe_surf_params::rotation. */
+   uint8_t rotation;
 };
 
 struct pvr_rect_mapping {
@@ -548,6 +554,16 @@ struct pvr_cmd_buffer_state {
    uint32_t vis_reg;
 
    struct util_dynarray query_indices;
+
+   /* Rotated images (pvr_image::rotated) that were written to or read. */
+   struct {
+      const struct pvr_image *image;
+      bool upright_valid;
+   } rotated_images[8];
+   uint32_t rotated_image_count;
+
+   /* One that the current graphics sub-command loads. */
+   const struct pvr_image *rotated_load_image;
 
    uint32_t max_shared_regs;
 

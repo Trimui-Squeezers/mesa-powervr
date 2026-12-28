@@ -39,6 +39,9 @@
 #include "pvr_queue.h"
 
 #include "util/u_atomic.h"
+#include "util/u_debug.h"
+#include "vk_format.h"
+#include "vk_util.h"
 #include "vk_object.h"
 #include "vk_instance.h"
 #include "wsi_common.h"
@@ -65,6 +68,36 @@ static bool pvr_can_present_on_device(VkPhysicalDevice pdevice, int fd)
    return match;
 }
 
+/* The tile writer can rotate its output, see pvr_image::rotated. Only the
+ * copy that is made for reading such an image is upright, and it isn't updated
+ * while a render pass runs.
+ */
+static bool pvr_can_rotate_swapchain(VkPhysicalDevice physicalDevice,
+                                     const VkSwapchainCreateInfoKHR *info)
+{
+   VK_FROM_HANDLE(pvr_physical_device, pdevice, physicalDevice);
+   const char *engine = pdevice->vk.instance->app_info.engine_name;
+   VkImageUsageFlags2KHR unsupported = VK_IMAGE_USAGE_STORAGE_BIT;
+
+   if (!debug_get_bool_option("PVR_ROTATE_SWAPCHAIN", true))
+      return false;
+
+   /* Zink always asks for these, but OpenGL has no way to use them with a
+    * window.
+    */
+   if (!engine || strcmp(engine, "mesa zink") != 0) {
+      unsupported |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+                     VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+   }
+
+   return pdevice->dev_info.ident.arch == PVR_DEVICE_ARCH_ROGUE &&
+          !(vk_swapchain_usage_flags(info) & unsupported) &&
+          !(info->flags & ~VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR) &&
+          info->imageArrayLayers == 1 &&
+          vk_format_get_blocksize(info->imageFormat) == 4 &&
+          vk_format_get_plane_count(info->imageFormat) == 1;
+}
+
 VkResult pvr_wsi_init(struct pvr_physical_device *pdevice)
 {
    VkResult result;
@@ -80,6 +113,7 @@ VkResult pvr_wsi_init(struct pvr_physical_device *pdevice)
       return result;
 
    pdevice->wsi_device.supports_modifiers = true;
+   pdevice->wsi_device.can_rotate_swapchain = pvr_can_rotate_swapchain;
    pdevice->wsi_device.can_present_on_device = pvr_can_present_on_device;
    pdevice->vk.wsi_device = &pdevice->wsi_device;
 

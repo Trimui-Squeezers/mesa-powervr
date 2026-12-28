@@ -67,6 +67,8 @@ struct wsi_drm_image_params {
    bool same_gpu;
    /* See wsi_image_info.explicit_sync. */
    bool explicit_sync;
+   /* See wsi_image_create_info::rotation. */
+   uint8_t rotation;
 
    uint32_t num_modifier_lists;
    const uint32_t *num_modifiers;

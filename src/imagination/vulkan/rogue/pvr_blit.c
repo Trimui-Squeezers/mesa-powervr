@@ -222,6 +222,7 @@ static void pvr_setup_transfer_surface(struct pvr_device *device,
    surface->vk_format = format;
    surface->mem_layout = image->memlayout;
    surface->sample_count = image->vk.samples;
+   surface->rotated_image = image->rotated.rotation ? image : NULL;
 
    if (image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED)
       surface->z_position = fdepth;

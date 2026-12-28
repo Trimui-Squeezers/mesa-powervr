@@ -79,6 +79,12 @@ struct pvr_pbe_surf_params {
    enum pvr_memlayout mem_layout;
    uint32_t stride;
 
+   /* Quarter turns, only for linear surfaces with 4 bytes per pixel. The width
+    * and height are the ones before the rotation, the stride and address those
+    * of the memory. See wsi_image_create_info::rotation.
+    */
+   uint8_t rotation;
+
    /* Depth size for renders */
    uint32_t depth;
 

@@ -320,6 +320,21 @@ void pvr_image_init(struct pvr_device *device,
    pvr_image_init_memlayout(image);
    pvr_image_init_physical_extent(image, pCreateInfo, pbe_stride_align);
    pvr_image_setup_mip_levels(image);
+
+   const struct wsi_image_create_info *wsi_info =
+      vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
+
+   if (wsi_info && wsi_info->rotation) {
+      assert(image->memlayout == PVR_MEMLAYOUT_LINEAR);
+      assert(vk_format_get_blocksize(image->vk.format) == 4);
+
+      image->rotated.rotation = wsi_info->rotation;
+      image->rotated.stride = align(image->vk.extent.height, pbe_stride_align);
+      image->rotated.size =
+         align64((uint64_t)image->rotated.stride * 4 * image->vk.extent.width,
+                 image->alignment);
+      image->total_size += image->rotated.size;
+   }
 }
 
 void pvr_image_fini(struct pvr_device *device, struct pvr_image *image)
@@ -405,6 +420,12 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
 
          return result;
       }
+
+      if (image->rotated.rotation) {
+         image->rotated.addr = image->dev_addr;
+         image->dev_addr =
+            PVR_DEV_ADDR_OFFSET(image->dev_addr, image->rotated.size);
+      }
    }
 
    return VK_SUCCESS;
@@ -434,6 +455,19 @@ void pvr_GetImageSubresourceLayout2(VkDevice device,
                                     VkSubresourceLayout2 *pLayout)
 {
    VK_FROM_HANDLE(pvr_image, image, _image);
+
+   /* Others only get to see the rotated picture. */
+   if (image->rotated.rotation) {
+      const VkDeviceSize pitch = image->rotated.stride * 4;
+
+      pLayout->subresourceLayout = (VkSubresourceLayout){
+         .size = image->rotated.size,
+         .rowPitch = pitch,
+         .arrayPitch = image->rotated.size,
+         .depthPitch = image->rotated.size,
+      };
+      return;
+   }
 
    pvr_get_image_subresource_layout(image,
                                     &pSubresource->imageSubresource,

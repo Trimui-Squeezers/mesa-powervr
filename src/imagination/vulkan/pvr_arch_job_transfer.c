@@ -759,7 +759,8 @@ pvr_mem_layout_spec(const struct pvr_transfer_cmd_surface *surface,
       if (!pvr_is_surface_aligned(*dev_addr_out, is_input, bpp))
          return vk_error(NULL, VK_ERROR_FORMAT_NOT_SUPPORTED);
 
-      if (unsigned_stride < *width_out)
+      /* The stride is the one after the rotation. */
+      if (unsigned_stride < (surface->rotation ? *height_out : *width_out))
          return vk_error(NULL, VK_ERROR_FORMAT_NOT_SUPPORTED);
 
       if (!is_input) {
@@ -837,6 +838,9 @@ pvr_pbe_setup_codegen_defaults(const struct pvr_device_info *dev_info,
                                 &surface_params->addr);
    if (result != VK_SUCCESS)
       return result;
+
+   surface_params->rotation = dst->rotation;
+   assert(!dst->rotation || state->custom_mapping.pass_count == 0U);
 
    surface_params->z_only_render = false;
    surface_params->depth = dst->depth;

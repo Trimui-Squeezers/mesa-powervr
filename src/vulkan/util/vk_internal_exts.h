@@ -39,6 +39,13 @@ struct wsi_image_create_info {
 
     /* if true, the image is a blit source */
     bool blit_src;
+
+    /* Quarter turns by which the image has to be rotated in memory, so that a
+     * display that is mounted sideways can show it. Pixel x, y is at
+     * height - 1 - y, x with 1 and at y, width - 1 - x with 3. Only set if
+     * wsi_device::can_rotate_swapchain allowed it.
+     */
+    uint8_t rotation;
 };
 
 struct wsi_memory_allocate_info {

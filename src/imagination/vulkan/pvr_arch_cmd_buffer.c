@@ -862,6 +862,11 @@ pvr_load_op_constants_create_and_upload(struct pvr_cmd_buffer *cmd_buffer,
       assert((load_op->clears_loads_state.rt_load_mask &
               load_op->clears_loads_state.rt_clear_mask) == 0);
       if (load_op->clears_loads_state.rt_load_mask & BITFIELD_BIT(i)) {
+         const struct pvr_image *image = pvr_image_view_get_image(image_view);
+
+         if (image->rotated.rotation)
+            cmd_buffer->state.rotated_load_image = image;
+
          result = pvr_setup_texture_state_words(cmd_buffer->device,
                                                 &texture_states[texture_count],
                                                 image_view,
@@ -1245,6 +1250,12 @@ static void pvr_setup_pbe_state(
    surface_params.height = iview->vk.extent.height;
    surface_params.z_only_render = false;
    surface_params.down_scale = down_scale;
+   surface_params.rotation = image->rotated.rotation;
+
+   if (image->rotated.rotation) {
+      surface_params.addr = image->rotated.addr;
+      surface_params.stride = image->rotated.stride;
+   }
 
    /* Setup render parameters. */
 
@@ -1671,6 +1682,13 @@ static VkResult pvr_render_targets_dataset_init(
    struct pvr_render_state *rstate,
    const struct pvr_renderpass_hwsetup_render *hw_render);
 
+static void pvr_rotated_image_written(struct pvr_cmd_buffer *cmd_buffer,
+                                      const struct pvr_image *image);
+
+static VkResult
+pvr_sub_cmd_gfx_load_rotated_image(struct pvr_cmd_buffer *cmd_buffer,
+                                   struct pvr_sub_cmd_gfx *gfx_sub_cmd);
+
 static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                                          struct pvr_cmd_buffer *cmd_buffer,
                                          struct pvr_sub_cmd_gfx *sub_cmd)
@@ -1806,6 +1824,18 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
    if (sub_cmd->barrier_store)
       job->process_empty_tiles = true;
 
+   if (!sub_cmd->barrier_store) {
+      for (uint32_t i = 0; i < hw_render->eot_surface_count; i++) {
+         const struct pvr_image *image = pvr_image_view_get_image(
+            render_pass_info
+               ->attachments[hw_render->eot_surfaces[i].attachment_idx]);
+
+         if (image->rotated.rotation) {
+            pvr_rotated_image_written(cmd_buffer, image);
+         }
+      }
+   }
+
    /* What follows a partial render has to continue with everything drawn so
     * far. The program that loads the attachments can't be used for that, it
     * clears them again or doesn't exist, depending on the load operations. So
@@ -1826,6 +1856,12 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
           sizeof(job->pbe_reg_words));
    job->pr_pds_pixel_event_data_offset =
       spm_eot_state->pixel_event_program_data_offset;
+
+   if (cmd_buffer->state.rotated_load_image) {
+      result = pvr_sub_cmd_gfx_load_rotated_image(cmd_buffer, sub_cmd);
+      if (result != VK_SUCCESS)
+         return result;
+   }
 
    render_target = pvr_get_render_target(hw_render, rstate);
    job->view_state.rt_datasets = &render_target->rt_dataset[0];
@@ -5471,6 +5507,8 @@ PVR_PER_ARCH(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
    }
 
    state->query_indices = UTIL_DYNARRAY_INIT;
+   state->rotated_image_count = 0;
+   state->rotated_load_image = NULL;
 
    memset(state->barriers_needed,
           0xFF,
@@ -5482,9 +5520,9 @@ PVR_PER_ARCH(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
    return VK_SUCCESS;
 }
 
-VkResult
-pvr_arch_cmd_buffer_add_transfer_cmd(struct pvr_cmd_buffer *cmd_buffer,
-                                     struct pvr_transfer_cmd *transfer_cmd)
+static VkResult
+pvr_cmd_buffer_add_simple_transfer_cmd(struct pvr_cmd_buffer *cmd_buffer,
+                                       struct pvr_transfer_cmd *transfer_cmd)
 {
    struct pvr_sub_cmd_transfer *sub_cmd;
    VkResult result;
@@ -5497,6 +5535,300 @@ pvr_arch_cmd_buffer_add_transfer_cmd(struct pvr_cmd_buffer *cmd_buffer,
    sub_cmd = &cmd_buffer->state.current_sub_cmd->transfer;
 
    list_addtail(&transfer_cmd->link, sub_cmd->transfer_cmds);
+
+   return VK_SUCCESS;
+}
+
+/* Copies the picture of a rotated image to its upright copy or back. */
+static VkResult pvr_rotated_image_copy(struct pvr_cmd_buffer *cmd_buffer,
+                                       const struct pvr_image *image,
+                                       bool to_upright)
+{
+   const VkFormat format = pvr_get_raw_copy_format(image->vk.format);
+   const struct pvr_transfer_cmd_surface upright = {
+      .dev_addr = image->dev_addr,
+      .width = image->vk.extent.width,
+      .height = image->vk.extent.height,
+      .depth = 1,
+      .stride = pvr_single_plane_const(image)->physical_extent.width,
+      .vk_format = format,
+      .mem_layout = PVR_MEMLAYOUT_LINEAR,
+      .sample_count = 1,
+   };
+   const struct pvr_transfer_cmd_surface rotated = {
+      .dev_addr = image->rotated.addr,
+      .width = image->vk.extent.height,
+      .height = image->vk.extent.width,
+      .depth = 1,
+      .stride = image->rotated.stride,
+      .vk_format = format,
+      .mem_layout = PVR_MEMLAYOUT_LINEAR,
+      .sample_count = 1,
+   };
+   const struct pvr_transfer_cmd_surface *src = to_upright ? &rotated : &upright;
+   const struct pvr_transfer_cmd_surface *dst = to_upright ? &upright : &rotated;
+   struct pvr_transfer_cmd *transfer_cmd;
+   VkResult result;
+
+   transfer_cmd = vk_zalloc(&cmd_buffer->vk.pool->alloc,
+                            sizeof(*transfer_cmd),
+                            8U,
+                            VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+   if (!transfer_cmd) {
+      return vk_command_buffer_set_error(&cmd_buffer->vk,
+                                         VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   transfer_cmd->cmd_buffer = cmd_buffer;
+
+   transfer_cmd->sources[0].filter = PVR_FILTER_POINT;
+   transfer_cmd->sources[0].resolve_op = PVR_RESOLVE_BLEND;
+   transfer_cmd->sources[0].addr_mode = ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE;
+   transfer_cmd->sources[0].surface = *src;
+   transfer_cmd->source_count = 1;
+
+   /* What is drawn has the size of the source, the tile writer turns it. */
+   transfer_cmd->scissor.extent = (VkExtent2D){ src->width, src->height };
+   transfer_cmd->sources[0].mappings[0].src_rect = transfer_cmd->scissor;
+   transfer_cmd->sources[0].mappings[0].dst_rect = transfer_cmd->scissor;
+   transfer_cmd->sources[0].mapping_count = 1;
+
+   transfer_cmd->dst = *dst;
+   transfer_cmd->dst.width = src->width;
+   transfer_cmd->dst.height = src->height;
+   transfer_cmd->dst.rotation =
+      to_upright ? 4 - image->rotated.rotation : image->rotated.rotation;
+
+   result = pvr_cmd_buffer_add_simple_transfer_cmd(cmd_buffer, transfer_cmd);
+   if (result != VK_SUCCESS)
+      vk_free(&cmd_buffer->vk.pool->alloc, transfer_cmd);
+
+   return result;
+}
+
+static void pvr_rotated_image_set_state(struct pvr_cmd_buffer *cmd_buffer,
+                                        const struct pvr_image *image,
+                                        bool upright_valid)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   uint32_t i;
+
+   for (i = 0; i < state->rotated_image_count; i++) {
+      if (state->rotated_images[i].image == image)
+         break;
+   }
+
+   if (i == state->rotated_image_count) {
+      /* This many only fit in if something odd is going on. */
+      if (i == ARRAY_SIZE(state->rotated_images))
+         i = 0;
+      else
+         state->rotated_image_count++;
+   }
+
+   state->rotated_images[i].image = image;
+   state->rotated_images[i].upright_valid = upright_valid;
+}
+
+static void pvr_rotated_image_written(struct pvr_cmd_buffer *cmd_buffer,
+                                      const struct pvr_image *image)
+{
+   pvr_rotated_image_set_state(cmd_buffer, image, false);
+}
+
+/* Has to be called before anything reads a rotated image. Adds a transfer
+ * command if necessary.
+ */
+static VkResult
+pvr_rotated_image_make_upright(struct pvr_cmd_buffer *cmd_buffer,
+                               const struct pvr_image *image)
+{
+   const struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   VkResult result;
+
+   for (uint32_t i = 0; i < state->rotated_image_count; i++) {
+      if (state->rotated_images[i].image == image &&
+          state->rotated_images[i].upright_valid)
+         return VK_SUCCESS;
+   }
+
+   result = pvr_rotated_image_copy(cmd_buffer, image, true);
+   if (result == VK_SUCCESS)
+      pvr_rotated_image_set_state(cmd_buffer, image, true);
+
+   return result;
+}
+
+static VkResult
+pvr_cmd_buffer_insert_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
+                                    uint32_t src_stage_mask,
+                                    uint32_t dst_stage_mask);
+
+/* The same in a sub-command of its own, after all fragment work so far and
+ * before everything that follows. The current sub-command must have ended.
+ */
+static VkResult
+pvr_rotated_image_make_upright_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
+                                       const struct pvr_image *image)
+{
+   VkResult result;
+
+   result =
+      pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_TRANSFER);
+   if (result != VK_SUCCESS)
+      return result;
+
+   cmd_buffer->state.current_sub_cmd->transfer.serialize_with_frag = true;
+
+   result = pvr_rotated_image_make_upright(cmd_buffer, image);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+   if (result != VK_SUCCESS)
+      return result;
+
+   return pvr_cmd_buffer_insert_barrier_event(
+      cmd_buffer,
+      PVR_PIPELINE_STAGE_TRANSFER_BIT,
+      PVR_PIPELINE_STAGE_GEOM_BIT | PVR_PIPELINE_STAGE_FRAG_BIT |
+         PVR_PIPELINE_STAGE_COMPUTE_BIT | PVR_PIPELINE_STAGE_TRANSFER_BIT);
+}
+
+/* Inserts what is needed before a graphics sub-command that loads a rotated
+ * image, see also pvr_sub_cmd_gfx_align_ds_subtiles().
+ */
+static VkResult
+pvr_sub_cmd_gfx_load_rotated_image(struct pvr_cmd_buffer *cmd_buffer,
+                                   struct pvr_sub_cmd_gfx *gfx_sub_cmd)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   struct pvr_sub_cmd *const sub_cmd =
+      container_of(gfx_sub_cmd, struct pvr_sub_cmd, gfx);
+   const struct pvr_image *image = state->rotated_load_image;
+   struct pvr_sub_cmd *new_sub_cmd;
+   VkResult result;
+
+   assert(sub_cmd == state->current_sub_cmd);
+   assert(list_last_entry(&cmd_buffer->sub_cmds, struct pvr_sub_cmd, link) ==
+          sub_cmd);
+
+   state->rotated_load_image = NULL;
+
+   /* The state is the one after this sub-command, which may have written to the
+    * image. So always copy.
+    */
+   state->current_sub_cmd = NULL;
+
+   result =
+      pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_TRANSFER);
+   if (result != VK_SUCCESS)
+      return result;
+
+   new_sub_cmd = state->current_sub_cmd;
+   new_sub_cmd->transfer.serialize_with_frag = true;
+
+   result = pvr_rotated_image_copy(cmd_buffer, image, true);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+   if (result != VK_SUCCESS)
+      return result;
+
+   /* Place it directly before the graphics sub-command. */
+   list_move_to(&new_sub_cmd->link, sub_cmd->link.prev);
+
+   state->current_sub_cmd = sub_cmd;
+   gfx_sub_cmd->wait_on_previous_transfer = true;
+
+   return VK_SUCCESS;
+}
+
+static inline bool pvr_rotated_image_is_sampled(const struct pvr_image *image)
+{
+   return image->vk.usage &
+          (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
+}
+
+/* For shaders that may read any of the images written to so far. */
+static VkResult
+pvr_rotated_images_make_sampled_upright(struct pvr_cmd_buffer *cmd_buffer)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+
+   for (uint32_t i = 0; i < state->rotated_image_count; i++) {
+      const struct pvr_image *image = state->rotated_images[i].image;
+      VkResult result;
+
+      if (state->rotated_images[i].upright_valid ||
+          !pvr_rotated_image_is_sampled(image))
+         continue;
+
+      result = pvr_rotated_image_make_upright_sub_cmd(cmd_buffer, image);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   return VK_SUCCESS;
+}
+
+VkResult
+pvr_arch_cmd_buffer_add_transfer_cmd(struct pvr_cmd_buffer *cmd_buffer,
+                                     struct pvr_transfer_cmd *transfer_cmd)
+{
+   const struct pvr_image *dst_image = transfer_cmd->dst.rotated_image;
+   bool direct = true;
+   VkResult result;
+
+   for (uint32_t i = 0; i < transfer_cmd->source_count; i++) {
+      const struct pvr_transfer_cmd_surface *src =
+         &transfer_cmd->sources[i].surface;
+
+      if (src->rotated_image) {
+         result =
+            pvr_rotated_image_make_upright(cmd_buffer, src->rotated_image);
+         if (result != VK_SUCCESS)
+            return result;
+      }
+
+      /* Sources that aren't aligned need workarounds which change the
+       * destination, too (pvr_get_custom_mapping()).
+       */
+      if (src->dev_addr.addr %
+          ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1_TEXADDR_ALIGNMENT)
+         direct = false;
+   }
+
+   if (!dst_image)
+      return pvr_cmd_buffer_add_simple_transfer_cmd(cmd_buffer, transfer_cmd);
+
+   if (transfer_cmd->source_count > 1)
+      direct = false;
+
+   if (direct) {
+      transfer_cmd->dst.dev_addr = dst_image->rotated.addr;
+      transfer_cmd->dst.stride = dst_image->rotated.stride;
+      transfer_cmd->dst.rotation = dst_image->rotated.rotation;
+
+      result = pvr_cmd_buffer_add_simple_transfer_cmd(cmd_buffer, transfer_cmd);
+      if (result == VK_SUCCESS)
+         pvr_rotated_image_written(cmd_buffer, dst_image);
+
+      return result;
+   }
+
+   result = pvr_rotated_image_make_upright(cmd_buffer, dst_image);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = pvr_cmd_buffer_add_simple_transfer_cmd(cmd_buffer, transfer_cmd);
+   if (result != VK_SUCCESS)
+      return result;
+
+   /* The caller frees the command on errors, but it's in the list now. */
+   if (pvr_rotated_image_copy(cmd_buffer, dst_image, false) != VK_SUCCESS)
+      mesa_loge("Failed to rotate an image after writing to it.");
 
    return VK_SUCCESS;
 }
@@ -10119,6 +10451,10 @@ void PVR_PER_ARCH(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
 
    assert(cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY);
 
+   /* The secondary command buffers may write to the images. */
+   for (uint32_t i = 0; i < state->rotated_image_count; i++)
+      state->rotated_images[i].upright_valid = false;
+
    /* Reset the CPU copy of the most recent PPP state of the primary command
     * buffer.
     *
@@ -10564,6 +10900,70 @@ pvr_image_barrier_dst_stages(const struct pvr_device *device,
    return stages;
 }
 
+/* Updates the upright copies of rotated images if shaders may read them after
+ * the barrier. Transfers and loads take care of that themselves.
+ */
+static VkResult
+pvr_rotated_images_barrier(struct pvr_cmd_buffer *cmd_buffer,
+                           const VkDependencyInfo *dep_info)
+{
+   const VkAccessFlags2 shader_reads =
+      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+      VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   VkResult result;
+
+   for (uint32_t i = 0; i < dep_info->imageMemoryBarrierCount; i++) {
+      const VkImageMemoryBarrier2 *barrier = &dep_info->pImageMemoryBarriers[i];
+      VK_FROM_HANDLE(pvr_image, image, barrier->image);
+
+      if (!image->rotated.rotation)
+         continue;
+
+      /* The upright copy isn't needed any more. If the image is used after it
+       * was presented there has to be another barrier.
+       */
+      if (barrier->newLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
+         for (uint32_t j = 0; j < state->rotated_image_count; j++) {
+            if (state->rotated_images[j].image == image) {
+               state->rotated_images[j] =
+                  state->rotated_images[--state->rotated_image_count];
+               break;
+            }
+         }
+         continue;
+      }
+
+      if (!pvr_rotated_image_is_sampled(image) ||
+          barrier->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+          !(barrier->dstAccessMask & shader_reads))
+         continue;
+
+      result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+      if (result == VK_SUCCESS)
+         result = pvr_rotated_image_make_upright_sub_cmd(cmd_buffer, image);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   if (!state->rotated_image_count)
+      return VK_SUCCESS;
+
+   for (uint32_t i = 0; i < dep_info->memoryBarrierCount; i++) {
+      if (!(dep_info->pMemoryBarriers[i].dstAccessMask & shader_reads))
+         continue;
+
+      result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+      if (result == VK_SUCCESS)
+         result = pvr_rotated_images_make_sampled_upright(cmd_buffer);
+      if (result != VK_SUCCESS)
+         return result;
+      break;
+   }
+
+   return VK_SUCCESS;
+}
+
 /* This is just enough to handle vkCmdPipelineBarrier().
  * TODO: Complete?
  */
@@ -10584,6 +10984,15 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   if (!state->current_sub_cmd ||
+       state->current_sub_cmd->type != PVR_SUB_CMD_TYPE_GRAPHICS) {
+      result = pvr_rotated_images_barrier(cmd_buffer, pDependencyInfo);
+      if (result != VK_SUCCESS) {
+         pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+         return;
+      }
+   }
 
    for (uint32_t i = 0; i < pDependencyInfo->memoryBarrierCount; i++) {
       vk_src_stage_mask |= pDependencyInfo->pMemoryBarriers[i].srcStageMask;
@@ -10863,6 +11272,14 @@ void PVR_PER_ARCH(CmdWaitEvents2)(VkCommandBuffer commandBuffer,
    };
 
    pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+
+   if (!cmd_buffer->state.render_pass_info.pass) {
+      for (uint32_t i = 0; i < eventCount && result == VK_SUCCESS; i++)
+         result = pvr_rotated_images_barrier(cmd_buffer, &pDependencyInfos[i]);
+
+      if (result != VK_SUCCESS)
+         pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+   }
 }
 
 void PVR_PER_ARCH(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer,
@@ -10886,6 +11303,8 @@ VkResult PVR_PER_ARCH(EndCommandBuffer)(VkCommandBuffer commandBuffer)
     * here.
     */
    result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+   if (result == VK_SUCCESS)
+      result = pvr_rotated_images_make_sampled_upright(cmd_buffer);
    if (result != VK_SUCCESS)
       pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
 

@@ -591,6 +591,7 @@ wsi_configure_native_image(const struct wsi_swapchain *chain,
       return result;
 
    info->explicit_sync = params->explicit_sync;
+   info->wsi.rotation = params->rotation;
 
    if (params->num_modifier_lists == 0) {
       /* If we don't have modifiers, fall back to the legacy "scanout" flag */

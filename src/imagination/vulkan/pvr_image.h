@@ -66,6 +66,20 @@ struct pvr_image {
 
    uint8_t plane_count;
    struct pvr_image_plane planes[PVR_MAX_PLANE_COUNT];
+
+   /* An image for a display that is mounted sideways. Everything is written to
+    * the rotated picture at the start of the memory, by the tile writer. The
+    * planes and dev_addr describe an upright copy after it, which has to be
+    * updated with pvr_rotated_image_make_upright() before it's read.
+    */
+   struct {
+      /* Quarter turns, 0 if the image is a normal one. */
+      uint8_t rotation;
+      pvr_dev_addr_t addr;
+      /* In pixels. */
+      uint32_t stride;
+      VkDeviceSize size;
+   } rotated;
 };
 
 /* Gets the first plane and asserts we only have one plane. For use in areas
