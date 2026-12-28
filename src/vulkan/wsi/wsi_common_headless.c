@@ -345,18 +345,18 @@ struct wsi_headless_image {
    /* whether the host side ownership is taken by the app or the display */
    bool busy_on_host;
 
-   /* whether the image may still be worked on by the device
+   /* when the image was last presented, 0 if never
     *
     * The headless display does not involve a presentation queue to wait for
     * the gpu out-fence. To let the app acquire the most likely idle image, we
-    * use a second boolean to steer the app to acquire all the swapchain images
-    * in a loop.
+    * use this to steer the app to acquire all the swapchain images in a loop.
     */
-   bool busy_on_device;
+   uint64_t present_serial;
 };
 
 struct wsi_headless_swapchain {
    struct wsi_swapchain base;
+   uint64_t present_serial;
    struct wsi_headless_image images[0];
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(wsi_headless_swapchain, base.base, VkSwapchainKHR,
@@ -381,7 +381,6 @@ wsi_headless_swapchain_release_images(struct wsi_swapchain *wsi_chain,
    for (uint32_t i = 0; i < count; i++) {
       uint32_t index = indices[i];
       assert(index < chain->base.image_count);
-      chain->images[index].busy_on_device = false;
       chain->images[index].busy_on_host = false;
    }
 
@@ -404,21 +403,23 @@ wsi_headless_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
    timespec_add(&end_time, &rel_timeout, &start_time);
 
    while (1) {
-      /* Try to find a free image. */
-      for (uint32_t i = 0; i < chain->base.image_count; i++) {
-         if (!chain->images[i].busy_on_host) {
-            if (chain->images[i].busy_on_device) {
-               /* simple trick to avoid the just presented image */
-               chain->images[i].busy_on_device = false;
-               continue;
-            }
+      struct wsi_headless_image *oldest = NULL;
 
-            /* We found a non-busy image */
-            *image_index = i;
-            chain->images[i].busy_on_host = true;
-            chain->images[i].busy_on_device = true;
-            return VK_SUCCESS;
-         }
+      /* Take the free image that was presented first. The GPU is the least
+       * likely to still be rendering to it.
+       */
+      for (uint32_t i = 0; i < chain->base.image_count; i++) {
+         struct wsi_headless_image *image = &chain->images[i];
+
+         if (!image->busy_on_host &&
+             (!oldest || image->present_serial < oldest->present_serial))
+            oldest = image;
+      }
+
+      if (oldest) {
+         *image_index = oldest - chain->images;
+         oldest->busy_on_host = true;
+         return VK_SUCCESS;
       }
 
       /* Check for timeout. */
@@ -441,6 +442,7 @@ wsi_headless_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
    assert(image_index < chain->base.image_count);
 
    chain->images[image_index].busy_on_host = false;
+   chain->images[image_index].present_serial = ++chain->present_serial;
 
    return VK_SUCCESS;
 }
@@ -565,7 +567,7 @@ wsi_headless_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
          goto fail_destroy_images;
 
       chain->images[image].busy_on_host = false;
-      chain->images[image].busy_on_device = false;
+      chain->images[image].present_serial = 0;
    }
 
    *swapchain_out = &chain->base;
