@@ -227,6 +227,52 @@ static inline bool tex_src_is_float(nir_tex_instr *tex,
    return nir_tex_instr_src_type(tex, src_idx) == nir_type_float;
 }
 
+/**
+ * \brief Tries to get a LOD that can be shared by all pixels.
+ *
+ * The hardware only takes it from shared registers. Temps don't work and
+ * constant registers read as zero.
+ *
+ * \param[in,out] b NIR builder.
+ * \param[in,out] common Shader data, or NULL.
+ * \param[in] lod The LOD.
+ * \return The LOD as a constant or a load_preamble, or NULL.
+ */
+static nir_def *
+get_shared_lod(nir_builder *b, pco_common_data *common, nir_def *lod)
+{
+   nir_scalar scalar = nir_scalar_chase_movs(nir_get_scalar(lod, 0));
+
+   if (nir_scalar_is_intrinsic(scalar) &&
+       nir_scalar_intrinsic_op(scalar) == nir_intrinsic_load_preamble) {
+      unsigned reg =
+         nir_intrinsic_base(nir_def_as_intrinsic(scalar.def)) + scalar.comp;
+
+      if (reg > ROGUE_MAX_REG_OFFSET)
+         return NULL;
+
+      if (common)
+         common->ubo_push.alloc_first = true;
+
+      return nir_load_preamble(b, 1, 32, .base = reg);
+   }
+
+   bool int_lod = nir_scalar_is_alu(scalar) &&
+                  nir_scalar_alu_op(scalar) == nir_op_i2f32;
+   if (int_lod)
+      scalar = nir_scalar_chase_alu_src(scalar, 0);
+
+   if (!nir_scalar_is_const(scalar))
+      return NULL;
+
+   uint32_t imm = int_lod ? fui((float)nir_scalar_as_int(scalar))
+                          : nir_scalar_as_uint(scalar);
+   if (imm && (!common || !pco_reserve_imm_shared(common, imm)))
+      return NULL;
+
+   return nir_imm_int(b, imm);
+}
+
 nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
 {
    nir_def *comps[NIR_MAX_VEC_COMPONENTS];
@@ -255,22 +301,28 @@ nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
       smp_flags.array = true;
    }
 
-   /* Emit LOD (if present). */
+   /* Emit LOD (if present). A LOD per pixel makes sampling several times slower,
+    * so use the shared LOD if it's the same for all pixels.
+    */
+   nir_def *shared_lod = nir_undef(b, 1, 32);
    bool lod_present = false;
    assert(!!params->lod_ddx == !!params->lod_ddy);
    assert((!!params->lod_bias + !!params->lod_replace + !!params->lod_ddx) < 2);
-   if (params->lod_bias) {
+   if (params->lod_bias || params->lod_replace) {
+      nir_def *lod = params->lod_bias ? params->lod_bias : params->lod_replace;
       lod_present = true;
-      comps[count++] = params->lod_bias;
 
-      smp_flags.pplod = true;
-      smp_flags.lod_mode = PCO_LOD_MODE_BIAS;
-   } else if (params->lod_replace) {
-      lod_present = true;
-      comps[count++] = params->lod_replace;
+      /* Overriding the address needs a LOD per pixel. */
+      nir_def *shared = params->addr_lo ? NULL
+                                        : get_shared_lod(b, params->common, lod);
+      smp_flags.pplod = !shared;
+      smp_flags.lod_mode = params->lod_bias ? PCO_LOD_MODE_BIAS
+                                            : PCO_LOD_MODE_REPLACE;
 
-      smp_flags.pplod = true;
-      smp_flags.lod_mode = PCO_LOD_MODE_REPLACE;
+      if (smp_flags.pplod)
+         comps[count++] = lod;
+      else
+         shared_lod = shared;
    } else if (params->lod_ddx) {
       lod_present = true;
 
@@ -362,6 +414,7 @@ nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
                                         smp_data,
                                         params->tex_state,
                                         params->smp_state,
+                                        shared_lod,
                                         .smp_flags_pco = smp_flags._,
                                         .range = count);
 
@@ -377,6 +430,7 @@ nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
                                      smp_data,
                                      params->tex_state,
                                      params->smp_state,
+                                     shared_lod,
                                      .smp_flags_pco = smp_flags._,
                                      .range = count,
                                      .enabled_channels = params->sample_components);
@@ -393,6 +447,7 @@ nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
                                smp_data,
                                params->tex_state,
                                params->smp_state,
+                               shared_lod,
                                .smp_flags_pco = smp_flags._,
                                .range = count);
    }
@@ -409,6 +464,7 @@ nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
                               smp_data,
                               params->tex_state,
                               params->smp_state,
+                              shared_lod,
                               .smp_flags_pco = smp_flags._,
                               .range = count);
 
@@ -477,6 +533,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    BITSET_DECLARE(tex_src_set, nir_num_tex_src_types) = { 0 };
    nir_def *tex_srcs[nir_num_tex_src_types];
    pco_smp_params params = {
+      .common = &data->common,
       .dest_type = tex->dest_type,
       .sampler_dim = tex->sampler_dim,
    };

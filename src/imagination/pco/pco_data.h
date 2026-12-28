@@ -221,6 +221,7 @@ typedef struct _pco_ubo_push_range {
 /** Uniform buffer data that is loaded into shareds once per draw. */
 typedef struct _pco_ubo_push_data {
    pco_range range; /** Shareds range. */
+   bool alloc_first; /** Used as a LOD, which needs low registers. */
 
    unsigned range_count;
    pco_ubo_push_range ranges[PCO_MAX_UBO_PUSH_RANGES];
@@ -248,6 +249,7 @@ typedef struct _pco_common_data {
 
    /** Immediates that are loaded into shareds once per draw. */
    bool can_push_imms;
+   bool imms_reserved; /** PCO_MAX_IMM_CONSTS shareds are set aside. */
    pco_range imm_consts;
    uint32_t imm_data[PCO_MAX_IMM_CONSTS];
 

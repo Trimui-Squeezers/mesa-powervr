@@ -1813,6 +1813,8 @@ static_assert(sizeof(pco_smp_flags) == sizeof(uint16_t),
 
 /* PCO IR passes. */
 bool pco_const_imms(pco_shader *shader);
+bool pco_reserve_imm_shared(pco_common_data *common, uint32_t imm);
+bool pco_get_imm_shared(pco_common_data *common, uint32_t imm, unsigned *reg);
 bool pco_bool(pco_shader *shader);
 bool pco_cf(pco_shader *shader);
 bool pco_dce(pco_shader *shader);

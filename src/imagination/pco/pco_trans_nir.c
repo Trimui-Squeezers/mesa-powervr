@@ -2183,6 +2183,28 @@ static pco_instr *lower_smp(trans_ctx *tctx,
    }
 
    pco_ref shared_lod = pco_ref_null();
+   if (!smp_flags.pplod && (smp_flags.lod_mode == PCO_LOD_MODE_BIAS ||
+                            smp_flags.lod_mode == PCO_LOD_MODE_REPLACE)) {
+      if (nir_src_is_const(intr->src[3])) {
+         uint32_t imm = nir_src_as_uint(intr->src[3]);
+         shared_lod = pco_zero;
+
+         if (imm) {
+            unsigned reg = 0;
+            ASSERTED bool found =
+               pco_get_imm_shared(&tctx->shader->data.common, imm, &reg);
+            assert(found);
+            shared_lod = pco_ref_hwreg(reg, PCO_REG_CLASS_SHARED);
+         }
+      } else {
+         nir_intrinsic_instr *lod = nir_src_as_intrinsic(intr->src[3]);
+         assert(lod->intrinsic == nir_intrinsic_load_preamble);
+         shared_lod =
+            pco_ref_hwreg(tctx->shader->data.common.ubo_push.range.start +
+                             nir_intrinsic_base(lod),
+                          PCO_REG_CLASS_SHARED);
+      }
+   }
 
    bool is_dyn = is_dynidx_tex_state || is_dynidx_smp_state;
    assert(!is_dyn || (nir_tex_state->intrinsic != nir_intrinsic_load_preamble));

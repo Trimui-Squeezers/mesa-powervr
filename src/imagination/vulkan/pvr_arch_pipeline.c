@@ -2561,6 +2561,14 @@ static void pvr_init_descriptors(pco_data *data,
    }
 }
 
+static void pvr_alloc_ubo_push(pco_data *data)
+{
+   if (data->common.ubo_push.range.count > 0) {
+      data->common.ubo_push.range.start = data->common.shareds;
+      data->common.shareds += data->common.ubo_push.range.count;
+   }
+}
+
 static void pvr_setup_descriptors(pco_data *data,
                                   nir_shader *nir,
                                   struct vk_pipeline_layout *layout)
@@ -2690,10 +2698,8 @@ static void pvr_setup_descriptors(pco_data *data,
       data->common.shareds += count;
    }
 
-   if (data->common.ubo_push.range.count > 0) {
-      data->common.ubo_push.range.start = data->common.shareds;
-      data->common.shareds += data->common.ubo_push.range.count;
-   }
+   if (!data->common.ubo_push.alloc_first)
+      pvr_alloc_ubo_push(data);
 
    if (data->common.uses.point_sampler) {
       data->common.shareds = ALIGN_POT(data->common.shareds, 4);
@@ -2828,6 +2834,16 @@ static void pvr_postprocess_shader_data(pco_data *data,
                                         struct usc_mrt_setup *mrt_setup)
 {
    const VkGraphicsPipelineCreateInfo *pGraphicsCreateInfo = pCreateInfo;
+
+   /* LODs have to be in shareds that can be addressed directly. */
+   assert(!data->common.shareds);
+   if (data->common.imms_reserved) {
+      data->common.imm_consts.start = data->common.shareds;
+      data->common.shareds += PCO_MAX_IMM_CONSTS;
+   }
+
+   if (data->common.ubo_push.alloc_first)
+      pvr_alloc_ubo_push(data);
 
    switch (nir->info.stage) {
    case MESA_SHADER_VERTEX: {

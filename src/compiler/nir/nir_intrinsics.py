@@ -3221,24 +3221,25 @@ intrinsic("load_smp_meta_pco", src_comp=[1], dest_comp=0, indices=[DESC_SET, BIN
 
 index("uint16_t", "smp_flags_pco")
 
-# smp_pco(data, tex_state, smp_state)
+# smp_pco(data, tex_state, smp_state, shared_lod)
 # Performs a standard sampling operation with the given data and state words.
+# shared_lod is the LOD bias or replacement for all pixels, unless the flags ask for one per pixel in the data.
 # Outputs between 1-4 comps.
-intrinsic("smp_pco", src_comp=[16, 4, 4], dest_comp=0, indices=[SMP_FLAGS_PCO, RANGE, ACCESS], bit_sizes=[32])
+intrinsic("smp_pco", src_comp=[16, 4, 4, 1], dest_comp=0, indices=[SMP_FLAGS_PCO, RANGE, ACCESS], bit_sizes=[32])
 
-# smp_coeffs_pco(data, tex_state, smp_state)
+# smp_coeffs_pco(data, tex_state, smp_state, shared_lod)
 # Returns the calculated sampling coefficients for the given data and state words.
 # Actually outputs 7/14 components, but NIR doesn't support those for num_components, so fake it as 16 for now.
-intrinsic("smp_coeffs_pco", src_comp=[16, 4, 4], dest_comp=16, indices=[SMP_FLAGS_PCO, RANGE, ACCESS], bit_sizes=[32])
+intrinsic("smp_coeffs_pco", src_comp=[16, 4, 4, 1], dest_comp=16, indices=[SMP_FLAGS_PCO, RANGE, ACCESS], bit_sizes=[32])
 
-# smp_raw_pco(data, tex_state, smp_state)
+# smp_raw_pco(data, tex_state, smp_state, shared_lod)
 # Returns the raw sampling data for the given data and state words.
 # Actually outputs 4/8/12/16 components, but NIR doesn't support num_components == 12, so fake it as 8 for now.
-intrinsic("smp_raw_pco", src_comp=[16, 4, 4], dest_comp=16, indices=[SMP_FLAGS_PCO, RANGE, ENABLED_CHANNELS, ACCESS], bit_sizes=[32])
+intrinsic("smp_raw_pco", src_comp=[16, 4, 4, 1], dest_comp=16, indices=[SMP_FLAGS_PCO, RANGE, ENABLED_CHANNELS, ACCESS], bit_sizes=[32])
 
-# smp_write_pco(data, tex_state, smp_state)
+# smp_write_pco(data, tex_state, smp_state, shared_lod)
 # Performs a sample write for the given data and state words.
-intrinsic("smp_write_pco", src_comp=[16, 4, 4], indices=[SMP_FLAGS_PCO, RANGE, ACCESS], bit_sizes=[32])
+intrinsic("smp_write_pco", src_comp=[16, 4, 4, 1], indices=[SMP_FLAGS_PCO, RANGE, ACCESS], bit_sizes=[32])
 
 # alphatst_pco(data, comparator, comparison op)
 # Performs an alpha test on the given parameters, returning float 0/1 depending on the comparison result.

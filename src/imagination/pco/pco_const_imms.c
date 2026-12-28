@@ -164,16 +164,45 @@ inline static const struct const_reg_def *constreg_lookup(uint32_t imm)
 }
 
 /**
+ * \brief Adds an immediate that has to be in a shared register.
+ *
+ * Has to be called before shareds are allocated. The immediates are then put in
+ * the first shareds, so that they can be addressed directly.
+ *
+ * \param[in,out] common Shader data.
+ * \param[in] imm The immediate.
+ * \return False if it can't be added.
+ */
+bool pco_reserve_imm_shared(pco_common_data *common, uint32_t imm)
+{
+   pco_range *range = &common->imm_consts;
+
+   if (!common->can_push_imms || PCO_DEBUG(NO_IMM_PUSH))
+      return false;
+
+   for (unsigned i = 0; i < range->count; ++i) {
+      if (common->imm_data[i] == imm)
+         return true;
+   }
+
+   if (range->count == PCO_MAX_IMM_CONSTS)
+      return false;
+
+   common->imm_data[range->count++] = imm;
+   common->imms_reserved = true;
+   return true;
+}
+
+/**
  * \brief Gets a shared register that is loaded with an immediate.
  *
- * \param[in,out] shader PCO shader.
+ * \param[in,out] common Shader data.
  * \param[in] imm The immediate.
- * \param[out] reg The shared register.
+ * \param[out] reg The index of the shared register.
  * \return False if there is none.
  */
-static bool get_imm_shared(pco_shader *shader, uint32_t imm, pco_ref *reg)
+bool pco_get_imm_shared(pco_common_data *common, uint32_t imm, unsigned *reg)
 {
-   pco_common_data *common = &shader->data.common;
    pco_range *range = &common->imm_consts;
    unsigned i;
 
@@ -187,7 +216,8 @@ static bool get_imm_shared(pco_shader *shader, uint32_t imm, pco_ref *reg)
 
    if (i == range->count) {
       if (range->count == PCO_MAX_IMM_CONSTS ||
-          common->shareds >= PCO_MAX_IMM_CONST_SHAREDS) {
+          (!common->imms_reserved &&
+           common->shareds >= PCO_MAX_IMM_CONST_SHAREDS)) {
          return false;
       }
 
@@ -195,10 +225,11 @@ static bool get_imm_shared(pco_shader *shader, uint32_t imm, pco_ref *reg)
          range->start = common->shareds;
 
       common->imm_data[range->count++] = imm;
-      ++common->shareds;
+      if (!common->imms_reserved)
+         ++common->shareds;
    }
 
-   *reg = pco_ref_hwreg(range->start + i, PCO_REG_CLASS_SHARED);
+   *reg = range->start + i;
    return true;
 }
 
@@ -221,13 +252,15 @@ bool pco_const_imms(pco_shader *shader)
             constreg_lookup(pco_ref_get_imm(instr->src[0]));
 
          if (!const_reg_def) {
-            pco_ref shared;
-            if (get_imm_shared(shader,
-                               pco_ref_get_imm(instr->src[0]),
-                               &shared)) {
+            unsigned shared;
+            if (pco_get_imm_shared(&shader->data.common,
+                                   pco_ref_get_imm(instr->src[0]),
+                                   &shared)) {
                pco_builder b =
                   pco_builder_create(func, pco_cursor_before_instr(instr));
-               pco_mov(&b, instr->dest[0], shared);
+               pco_mov(&b,
+                       instr->dest[0],
+                       pco_ref_hwreg(shared, PCO_REG_CLASS_SHARED));
                pco_instr_delete(instr);
                progress = true;
             }

@@ -66,6 +66,9 @@ void pco_print_binary(pco_shader *shader, FILE *fp, const char *when);
 #include "compiler/nir/nir_builder.h"
 
 typedef struct _pco_smp_params {
+   /** Optional, allows using a LOD that is shared by all pixels. */
+   struct _pco_common_data *common;
+
    nir_def *tex_state;
    nir_def *smp_state;
 
