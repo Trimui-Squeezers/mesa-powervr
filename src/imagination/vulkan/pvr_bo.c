@@ -526,7 +526,8 @@ void pvr_bo_suballocator_init(struct pvr_suballocator *allocator,
 void pvr_bo_suballocator_fini(struct pvr_suballocator *allocator)
 {
    pvr_bo_free(allocator->device, allocator->bo);
-   pvr_bo_free(allocator->device, allocator->bo_cached);
+   for (uint32_t i = 0; i < allocator->bo_cached_count; i++)
+      pvr_bo_free(allocator->device, allocator->bo_cached[i]);
 
    simple_mtx_destroy(&allocator->mtx);
 }
@@ -610,15 +611,15 @@ VkResult pvr_bo_suballoc(struct pvr_suballocator *allocator,
 
    alloc_size = MAX2(aligned_size, ALIGN_POT(allocator->default_size, align));
 
-   if (allocator->bo_cached) {
-      struct pvr_winsys_bo *bo_cached = allocator->bo_cached->bo;
+   /* All cached buffers have at least the default size. */
+   if (allocator->bo_cached_count) {
+      struct pvr_bo *bo_cached =
+         allocator->bo_cached[allocator->bo_cached_count - 1];
 
-      if (alloc_size <= bo_cached->size)
-         allocator->bo = allocator->bo_cached;
-      else
-         pvr_bo_free(allocator->device, allocator->bo_cached);
-
-      allocator->bo_cached = NULL;
+      if (alloc_size <= bo_cached->bo->size) {
+         allocator->bo = bo_cached;
+         allocator->bo_cached_count--;
+      }
    }
 
    if (!allocator->bo) {
@@ -664,18 +665,22 @@ void pvr_bo_suballoc_free(struct pvr_suballoc_bo *suballoc_bo)
    if (!suballoc_bo)
       return;
 
-   simple_mtx_lock(&suballoc_bo->allocator->mtx);
+   struct pvr_suballocator *const allocator = suballoc_bo->allocator;
 
+   simple_mtx_lock(&allocator->mtx);
+
+   /* Bigger buffers were made for a single big allocation, don't keep them. */
    if (p_atomic_read(&suballoc_bo->bo->ref_count) == 1 &&
-       !suballoc_bo->allocator->bo_cached) {
-      suballoc_bo->allocator->bo_cached = suballoc_bo->bo;
+       allocator->bo_cached_count < ARRAY_SIZE(allocator->bo_cached) &&
+       suballoc_bo->bo->bo->size <= 2 * allocator->default_size) {
+      allocator->bo_cached[allocator->bo_cached_count++] = suballoc_bo->bo;
    } else {
-      pvr_bo_free(suballoc_bo->allocator->device, suballoc_bo->bo);
+      pvr_bo_free(allocator->device, suballoc_bo->bo);
    }
 
-   simple_mtx_unlock(&suballoc_bo->allocator->mtx);
+   simple_mtx_unlock(&allocator->mtx);
 
-   vk_free(&suballoc_bo->allocator->device->vk.alloc, suballoc_bo);
+   vk_free(&allocator->device->vk.alloc, suballoc_bo);
 }
 
 /**

@@ -59,6 +59,9 @@ struct pvr_bo {
    uint32_t ref_count;
 };
 
+/* Free buffers a sub-allocator keeps, for 2 MiB with the default size. */
+#define PVR_SUBALLOCATOR_MAX_CACHED_BOS 16
+
 struct pvr_suballocator {
    /* Pointer to the pvr_device this allocator is associated with */
    struct pvr_device *device;
@@ -72,8 +75,11 @@ struct pvr_suballocator {
 
    /* Current buffer object where sub-allocations are made from */
    struct pvr_bo *bo;
-   /* Previous buffer that can be used when a new buffer object is needed */
-   struct pvr_bo *bo_cached;
+   /* Previous buffers that can be used when a new buffer object is needed.
+    * Creating one takes several system calls, and command buffers need many.
+    */
+   struct pvr_bo *bo_cached[PVR_SUBALLOCATOR_MAX_CACHED_BOS];
+   uint32_t bo_cached_count;
    /* Track from where to start the next sub-allocation */
    uint32_t next_offset;
 };

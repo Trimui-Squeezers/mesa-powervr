@@ -623,14 +623,6 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
       };
    }
 
-   if (data->common.spill_info.count > 0) {
-      program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
-         .type = PVR_BUFFER_TYPE_SPILL_INFO,
-         .size_in_dwords = data->common.spill_info.count,
-         .destination = data->common.spill_info.start,
-      };
-   }
-
    if (data->common.scratch_info.count > 0) {
       program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
          .type = PVR_BUFFER_TYPE_SCRATCH_INFO,
@@ -679,6 +671,20 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
          .type = PVR_BUFFER_TYPE_GLOBAL_SHMEM,
          .size_in_dwords = sizeof(uint64_t) / sizeof(uint32_t),
          .destination = data->cs.shmem.start,
+      };
+   }
+
+   /* The registers are reserved before it is known whether anything is spilled.
+    * Leave them out if they aren't used, except that there is always something
+    * to upload.
+    */
+   if (data->common.spill_info.count > 0 &&
+       (data->common.spilled_temps > 0 ||
+        (!program.buffer_count && !program.descriptor_set_count))) {
+      program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
+         .type = PVR_BUFFER_TYPE_SPILL_INFO,
+         .size_in_dwords = data->common.spill_info.count,
+         .destination = data->common.spill_info.start,
       };
    }
 

@@ -6248,10 +6248,19 @@ static VkResult pvr_setup_descriptor_mappings(
          }
 
          case PVR_BUFFER_TYPE_SPILL_INFO: {
+            /* Never read by the shader. The memory would be allocated for all
+             * instances with every upload.
+             */
+            if (!data->common.spilled_temps) {
+               PVR_WRITE(qword_buffer,
+                         device->null_state.zero_bo->vma->dev_addr.addr,
+                         special_buff_entry->const_offset,
+                         pds_info->data_size_in_dwords);
+               break;
+            }
+
             unsigned spill_block_size =
                data->common.spilled_temps * sizeof(uint32_t);
-            spill_block_size = spill_block_size ? spill_block_size
-                                                : sizeof(uint32_t);
 
             size_t total_spill_mem_size =
                spill_block_size * rogue_get_total_instance_count(dev_info);
