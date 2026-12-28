@@ -273,4 +273,24 @@ pvr_stage_mask_dst(VkPipelineStageFlags2 stage_mask)
    return pvr_stage_mask(stage_mask);
 }
 
+/**
+ * Adds the stages that can read data on behalf of the destination stages of a
+ * memory dependency.
+ *
+ * Linking can move calculations with uniforms from the fragment to the vertex
+ * shader, see pco_nir_link_coords(). So whatever makes uniforms visible to the
+ * fragment shader has to make them visible to the vertex shader too.
+ */
+static inline VkPipelineStageFlags2
+pvr_uniform_dst_stages(VkPipelineStageFlags2 stage_mask,
+                       VkAccessFlags2 access_mask)
+{
+   if ((stage_mask & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) &&
+       (access_mask &
+        (VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT)))
+      stage_mask |= VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+
+   return stage_mask;
+}
+
 #endif /* PVR_PIPELINE_H */

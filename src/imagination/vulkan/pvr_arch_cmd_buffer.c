@@ -10516,6 +10516,24 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
          pDependencyInfo->pImageMemoryBarriers[i].dstStageMask;
    }
 
+   /* Dependencies inside of a render pass are between fragments only, those can't
+    * make uniforms visible to its vertex shaders.
+    */
+   if (!state->current_sub_cmd ||
+       state->current_sub_cmd->type != PVR_SUB_CMD_TYPE_GRAPHICS) {
+      for (uint32_t i = 0; i < pDependencyInfo->memoryBarrierCount; i++) {
+         vk_dst_stage_mask |= pvr_uniform_dst_stages(
+            pDependencyInfo->pMemoryBarriers[i].dstStageMask,
+            pDependencyInfo->pMemoryBarriers[i].dstAccessMask);
+      }
+
+      for (uint32_t i = 0; i < pDependencyInfo->bufferMemoryBarrierCount; i++) {
+         vk_dst_stage_mask |= pvr_uniform_dst_stages(
+            pDependencyInfo->pBufferMemoryBarriers[i].dstStageMask,
+            pDependencyInfo->pBufferMemoryBarriers[i].dstAccessMask);
+      }
+   }
+
    src_stage_mask = pvr_stage_mask_src(vk_src_stage_mask);
    dst_stage_mask = pvr_stage_mask_dst(vk_dst_stage_mask);
 
@@ -10709,11 +10727,16 @@ void PVR_PER_ARCH(CmdWaitEvents2)(VkCommandBuffer commandBuffer,
       const VkDependencyInfo *info = &pDependencyInfos[i];
       VkPipelineStageFlags2 mask = 0;
 
-      for (uint32_t j = 0; j < info->memoryBarrierCount; j++)
-         mask |= info->pMemoryBarriers[j].dstStageMask;
+      for (uint32_t j = 0; j < info->memoryBarrierCount; j++) {
+         mask |= pvr_uniform_dst_stages(info->pMemoryBarriers[j].dstStageMask,
+                                        info->pMemoryBarriers[j].dstAccessMask);
+      }
 
-      for (uint32_t j = 0; j < info->bufferMemoryBarrierCount; j++)
-         mask |= info->pBufferMemoryBarriers[j].dstStageMask;
+      for (uint32_t j = 0; j < info->bufferMemoryBarrierCount; j++) {
+         mask |= pvr_uniform_dst_stages(
+            info->pBufferMemoryBarriers[j].dstStageMask,
+            info->pBufferMemoryBarriers[j].dstAccessMask);
+      }
 
       for (uint32_t j = 0; j < info->imageMemoryBarrierCount; j++)
          mask |= info->pImageMemoryBarriers[j].dstStageMask;

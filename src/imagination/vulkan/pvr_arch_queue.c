@@ -1264,8 +1264,12 @@ static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
       uint32_t stage_wait_count = 0;
 
       for (uint32_t wait_idx = 0; wait_idx < wait_count; wait_idx++) {
-         if (!(pvr_stage_mask_dst(waits[wait_idx].stage_mask) &
-               BITFIELD_BIT(i))) {
+         /* A semaphore makes everything visible, including uniforms. */
+         const VkPipelineStageFlags2 stage_mask =
+            pvr_uniform_dst_stages(waits[wait_idx].stage_mask,
+                                   VK_ACCESS_2_MEMORY_READ_BIT);
+
+         if (!(pvr_stage_mask_dst(stage_mask) & BITFIELD_BIT(i))) {
             continue;
          }
 

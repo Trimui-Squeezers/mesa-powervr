@@ -878,7 +878,9 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
          const VkPipelineStageFlags2 src_mask =
             barrier ? barrier->srcStageMask : dep->srcStageMask;
          const VkPipelineStageFlags2 dst_mask =
-            barrier ? barrier->dstStageMask : dep->dstStageMask;
+            pvr_uniform_dst_stages(
+               barrier ? barrier->dstStageMask : dep->dstStageMask,
+               barrier ? barrier->dstAccessMask : dep->dstAccessMask);
 
          if ((pvr_stage_mask_src(src_mask) & PVR_PIPELINE_STAGE_FRAG_BIT) &&
              (pvr_stage_mask_dst(dst_mask) & PVR_PIPELINE_STAGE_GEOM_BIT)) {
