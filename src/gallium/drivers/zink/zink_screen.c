@@ -4102,6 +4102,15 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
    zink_screen_fence_init(&screen->base);
 
    zink_screen_init_compiler(screen);
+   /* This changes the cached shaders, so it has to be known before the cache key
+    * is calculated. On PowerVR discards and flattened branches are expensive even
+    * if an uniform turns them off.
+    */
+   screen->driconf.inline_uniforms =
+      debug_get_bool_option("ZINK_INLINE_UNIFORMS",
+                            screen->is_cpu ||
+                            zink_driverid(screen) == VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA);
+
    if (!disk_cache_init(screen)) {
       if (!screen->driver_name_is_inferred)
          mesa_loge("ZINK: failed to initialize disk cache");
@@ -4119,8 +4128,6 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
    screen->base.is_video_format_supported = zink_is_video_format_supported;
 
    slab_create_parent(&screen->transfer_pool, sizeof(struct zink_transfer), 16);
-
-   screen->driconf.inline_uniforms = debug_get_bool_option("ZINK_INLINE_UNIFORMS", screen->is_cpu);
 
    if (!zink_screen_init_semaphore(screen)) {
       if (!screen->driver_name_is_inferred)

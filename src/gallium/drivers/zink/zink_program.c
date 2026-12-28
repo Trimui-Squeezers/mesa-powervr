@@ -106,6 +106,23 @@ shader_module_hash(const struct zink_shader_module *zm)
    return _mesa_hash_data(zm->key, key_size);
 }
 
+/* Whether there already is a variant for the current values of the inlined uniforms. */
+static bool
+has_inlined_variant(struct zink_gfx_program *prog, mesa_shader_stage stage,
+                    const struct zink_shader_key *key, unsigned num_uniforms)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(prog->shader_cache[stage]); i++) {
+      util_dynarray_foreach(&prog->shader_cache[stage][i][1], struct zink_shader_module *, pzm) {
+         const struct zink_shader_module *zm = *pzm;
+         const unsigned offset = zm->key_size + (zm->has_nonseamless ? sizeof(uint32_t) : 0);
+         if (zm->num_uniforms == num_uniforms &&
+             !memcmp(zm->key + offset, key->base.inlined_uniform_values, num_uniforms * sizeof(uint32_t)))
+            return true;
+      }
+   }
+   return false;
+}
+
 ALWAYS_INLINE static void
 gather_shader_module_info(struct zink_context *ctx, struct zink_screen *screen,
                           struct zink_shader *zs, struct zink_gfx_program *prog,
@@ -118,7 +135,8 @@ gather_shader_module_info(struct zink_context *ctx, struct zink_screen *screen,
    struct zink_shader_key *key = &state->shader_keys.key[stage];
    if (has_inline && ctx && zs->info.num_inlinable_uniforms &&
        ctx->inlinable_uniforms_valid_mask & BITFIELD64_BIT(stage)) {
-      if (zs->can_inline && (screen->is_cpu || prog->inlined_variant_count[stage] < ZINK_MAX_INLINED_VARIANTS))
+      if (zs->can_inline && (screen->is_cpu || prog->inlined_variant_count[stage] < ZINK_MAX_INLINED_VARIANTS ||
+                             has_inlined_variant(prog, stage, key, zs->info.num_inlinable_uniforms)))
          *inline_size = zs->info.num_inlinable_uniforms;
       else
          key->inline_uniforms = false;
