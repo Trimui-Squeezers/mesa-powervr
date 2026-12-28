@@ -470,6 +470,22 @@ static VkResult pvr_pds_vertex_attrib_programs_create_and_upload(
    return VK_SUCCESS;
 }
 
+/**
+ * Whether a stage can read a descriptor set. Linking can move calculations with
+ * uniforms from the fragment to the vertex shader, see pco_nir_link_coords().
+ */
+static inline bool
+pvr_stage_can_use_set(mesa_shader_stage stage,
+                      const struct pvr_descriptor_set_layout *set_layout)
+{
+   uint32_t stages = BITFIELD_BIT(stage);
+
+   if (stage == MESA_SHADER_VERTEX)
+      stages |= BITFIELD_BIT(MESA_SHADER_FRAGMENT);
+
+   return set_layout->stage_flags & stages;
+}
+
 static VkResult pvr_pds_descriptor_program_create_and_upload(
    struct pvr_device *const device,
    const VkAllocationCallbacks *const allocator,
@@ -499,7 +515,7 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
       const pco_range *desc_set_dynamic_range = &desc_set_data->dynamic_range;
 
       /* If the descriptor set isn't for this stage or is unused, skip it. */
-      if (!(BITFIELD_BIT(stage) & set_layout->stage_flags)) {
+      if (!pvr_stage_can_use_set(stage, set_layout)) {
          assert(!desc_set_data->used);
          continue;
       }
@@ -2509,7 +2525,7 @@ static void pvr_init_descriptors(pco_data *data,
          &data->common.desc_sets[desc_set];
 
       /* If the descriptor set isn't for this stage, skip it. */
-      if (!(BITFIELD_BIT(nir->info.stage) & set_layout->stage_flags))
+      if (!pvr_stage_can_use_set(nir->info.stage, set_layout))
          continue;
 
       desc_set_data->binding_count = set_layout->binding_count;
@@ -2565,7 +2581,7 @@ static void pvr_setup_descriptors(pco_data *data,
       assert(!(set_layout->size % sizeof(uint32_t)));
 
       /* If the descriptor set isn't for this stage or is unused, skip it. */
-      if (!(BITFIELD_BIT(stage) & set_layout->stage_flags)) {
+      if (!pvr_stage_can_use_set(stage, set_layout)) {
          assert(!desc_set_data->used);
          continue;
       }
@@ -2614,7 +2630,7 @@ static void pvr_setup_descriptors(pco_data *data,
          continue;
 
       /* If the descriptor set isn't for this stage or is unused, skip it. */
-      if (!(BITFIELD_BIT(stage) & set_layout->stage_flags)) {
+      if (!pvr_stage_can_use_set(stage, set_layout)) {
          assert(!desc_set_data->used);
          continue;
       }

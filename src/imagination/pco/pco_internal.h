@@ -77,6 +77,7 @@ enum pco_debug {
    PCO_DEBUG_NO_SOP = BITFIELD64_BIT(13),
    PCO_DEBUG_NO_POST_RA = BITFIELD64_BIT(14),
    PCO_DEBUG_NO_IMM_PUSH = BITFIELD64_BIT(15),
+   PCO_DEBUG_LINK_COORDS = BITFIELD64_BIT(16),
    PCO_DEBUG_NO_ITRSMP = BITFIELD64_BIT(17),
 };
 
@@ -1829,6 +1830,7 @@ bool pco_index(pco_shader *shader, bool skip_ssa);
 bool pco_opt_comp_only_vecs(pco_shader *shader);
 bool pco_nir_compute_instance_check(nir_shader *shader);
 bool pco_nir_link_clip_cull_vars(nir_shader *producer, nir_shader *consumer);
+bool pco_nir_link_coords(nir_shader *producer, nir_shader *consumer);
 bool pco_nir_link_multiview(nir_shader *producer,
                             nir_shader *consumer,
                             pco_data *consumer_data);
