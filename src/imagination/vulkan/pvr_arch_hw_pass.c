@@ -2495,7 +2495,6 @@ VkResult pvr_arch_create_renderpass_hwsetup(
    struct pvr_renderpass_hw_map *subpass_map;
    struct pvr_renderpass_hwsetup *hw_setup;
    struct pvr_renderpass_context *ctx;
-   bool requires_frag_pr = false;
    bool *surface_allocate;
    VkResult result;
 
@@ -2624,12 +2623,6 @@ VkResult pvr_arch_create_renderpass_hwsetup(
 
          if ((uint32_t)subpass->depth_stencil_attachment == i)
             int_attach->remaining_count++;
-
-         requires_frag_pr |= resolve_output_uses != 0;
-         /* TODO: Should this be checking the normal attachment store op? */
-         requires_frag_pr |= color_output_uses != 0 &&
-                             pass->attachments[i].stencil_store_op !=
-                                VK_ATTACHMENT_STORE_OP_STORE;
       }
 
       if (int_attach->attachment->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
@@ -2718,9 +2711,6 @@ VkResult pvr_arch_create_renderpass_hwsetup(
 
    /* Finalise the last in-progress render. */
    result = pvr_close_render(device, ctx);
-
-   for (uint32_t i = 0; i < hw_setup->render_count; i++)
-      hw_setup->renders[i].requires_frag_pr = requires_frag_pr;
 
 end_create_renderpass_hwsetup:
    if (result != VK_SUCCESS) {

@@ -189,8 +189,6 @@ struct pvr_renderpass_hwsetup_render {
    /* true if this HW render has lasting effects on its attachments. */
    bool has_side_effects;
 
-   bool requires_frag_pr;
-
    bool multiview_enabled;
 
    /* View mask for multiview. */

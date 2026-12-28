@@ -1397,14 +1397,6 @@ static void pvr_render_job_ws_fragment_pr_init_based_on_fragment_state(
       pvr_frag_km_stream_pbe_reg_words_offset(dev_info);
    const uint32_t eot_data_addr_byte_offset =
       pvr_frag_km_stream_pds_eot_data_addr_offset(dev_info);
-   const uint32_t view_index =
-      job->view_state.force_pds_pixel_event_data_offset_zero
-         ? 0
-         : job->view_state.view_index;
-   const uint32_t pr_pds_pixel_event_data_offset =
-      job->view_state.use_pds_pixel_event_data_offset
-         ? job->view_state.view[view_index].pds_pixel_event_data_offset
-         : job->pr_pds_pixel_event_data_offset;
 
    /* Massive copy :( */
    *state = *frag;
@@ -1423,7 +1415,7 @@ static void pvr_render_job_ws_fragment_pr_init_based_on_fragment_state(
    pvr_csb_pack ((uint32_t *)&state->fw_stream[eot_data_addr_byte_offset],
                  CR_EVENT_PIXEL_PDS_DATA,
                  eot_pds_data) {
-      eot_pds_data.addr = PVR_DEV_ADDR(pr_pds_pixel_event_data_offset);
+      eot_pds_data.addr = PVR_DEV_ADDR(job->pr_pds_pixel_event_data_offset);
    }
 }
 

@@ -150,11 +150,6 @@ struct pvr_render_job {
        */
       bool force_pds_pixel_event_data_offset_zero : 1;
 
-      /* True if a partial render job uses the same EOT program data for a
-       * pixel event as the fragment job and not from the scratch buffer.
-       */
-      bool use_pds_pixel_event_data_offset : 1;
-
       /* True if first_pds_bgnd_reg_values should be taken from the first
        * element of the view array. Otherwise view_index should be used.
        */

@@ -1151,15 +1151,6 @@ static VkResult pvr_load_op_state_data_create_and_upload(
                                                            pds_reg_values);
       if (result != VK_SUCCESS)
          return result;
-
-      pds_reg_values = view_state->view[view_index].pr_pds_bgnd_reg_values;
-      result =
-         pvr_load_op_state_data_create_and_upload_for_view(cmd_buffer,
-                                                           load_op,
-                                                           view_index,
-                                                           pds_reg_values);
-      if (result != VK_SUCCESS)
-         return result;
    }
 
    return VK_SUCCESS;
@@ -1790,13 +1781,6 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                    spm_bgobj_state->pds_reg_values,
                    ARRAY_SIZE(spm_bgobj_state->pds_reg_values));
 
-      STATIC_ASSERT(
-         ARRAY_SIZE(job->view_state.view[0].pr_pds_bgnd_reg_values) ==
-         ARRAY_SIZE(spm_bgobj_state->pds_reg_values));
-      typed_memcpy(job->view_state.view[0].pr_pds_bgnd_reg_values,
-                   spm_bgobj_state->pds_reg_values,
-                   ARRAY_SIZE(spm_bgobj_state->pds_reg_values));
-
       /* Configure the job view state for a barrier load */
       assert(!job->view_state.view_index);
       job->view_state.force_pds_bgnd_reg_values_zero = true;
@@ -1822,18 +1806,26 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
    if (sub_cmd->barrier_store)
       job->process_empty_tiles = true;
 
-   if (!hw_render->requires_frag_pr) {
-      memcpy(job->pr_pbe_reg_words,
-             job->pbe_reg_words,
-             sizeof(job->pbe_reg_words));
-      job->view_state.use_pds_pixel_event_data_offset = true;
-   } else {
-      memcpy(job->pr_pbe_reg_words,
-             &spm_eot_state->pbe_reg_words,
-             sizeof(job->pbe_reg_words));
-      job->pr_pds_pixel_event_data_offset =
-         spm_eot_state->pixel_event_program_data_offset;
+   /* What follows a partial render has to continue with everything drawn so
+    * far. The program that loads the attachments can't be used for that, it
+    * clears them again or doesn't exist, depending on the load operations. So
+    * partial renders use the scratch buffer.
+    */
+   for (uint32_t i = 0; i < ARRAY_SIZE(job->view_state.view); i++) {
+      STATIC_ASSERT(
+         ARRAY_SIZE(job->view_state.view[i].pr_pds_bgnd_reg_values) ==
+         ARRAY_SIZE(spm_bgobj_state->pds_reg_values));
+      typed_memcpy(job->view_state.view[i].pr_pds_bgnd_reg_values,
+                   spm_bgobj_state->pds_reg_values,
+                   ARRAY_SIZE(spm_bgobj_state->pds_reg_values));
    }
+   job->requires_spm_scratch_buffer = true;
+
+   memcpy(job->pr_pbe_reg_words,
+          &spm_eot_state->pbe_reg_words,
+          sizeof(job->pbe_reg_words));
+   job->pr_pds_pixel_event_data_offset =
+      spm_eot_state->pixel_event_program_data_offset;
 
    render_target = pvr_get_render_target(hw_render, rstate);
    job->view_state.rt_datasets = &render_target->rt_dataset[0];
@@ -4490,7 +4482,6 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
 
          dr_info->color_attachments[i].index_resolve = resolve_attach_idx;
          dr_info->hw_render.has_side_effects = true;
-         dr_info->hw_render.requires_frag_pr = true;
          dr_info->hw_render.eot_surface_count++;
 
          resolve_attach->sample_count = image->vk.samples;
@@ -4528,8 +4519,6 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
 
       if (attachment->store_op == VK_ATTACHMENT_STORE_OP_STORE)
          dr_info->hw_render.eot_surface_count++;
-      else
-         dr_info->hw_render.requires_frag_pr = true;
 
       if (attachment->store_op == VK_ATTACHMENT_STORE_OP_STORE ||
           attachment->resolve_mode) {
