@@ -97,6 +97,8 @@ static bool is_transparent(pco_instr *instr)
    case PCO_OP_FMUL:
    case PCO_OP_FMAD:
    case PCO_OP_FMAD2:
+   case PCO_OP_FMAD_POS:
+   case PCO_OP_FMAD2_POS:
    case PCO_OP_FRCP:
    case PCO_OP_FRSQ:
    case PCO_OP_FLOG:

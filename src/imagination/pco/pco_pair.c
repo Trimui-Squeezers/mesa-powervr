@@ -35,12 +35,13 @@ struct pair_def {
 struct mad_srcs {
    pco_ref src[3];
    bool sat;
+   bool pos; /** max(result, 0), only possible in phase 0. */
 };
 
 static inline bool is_plain_alu(pco_instr *instr)
 {
    if (instr->op != PCO_OP_FADD && instr->op != PCO_OP_FMUL &&
-       instr->op != PCO_OP_FMAD) {
+       instr->op != PCO_OP_FMAD && instr->op != PCO_OP_FMAD_POS) {
       return false;
    }
 
@@ -88,10 +89,12 @@ static bool can_pair(pco_instr *instr)
 /** Expresses an instruction as an (exactly equivalent) fmad. */
 static bool to_mad(pco_instr *instr, struct mad_srcs *mad)
 {
-   mad->sat = pco_instr_get_sat(instr);
+   mad->pos = instr->op == PCO_OP_FMAD_POS;
+   mad->sat = !mad->pos && pco_instr_get_sat(instr);
 
    switch (instr->op) {
    case PCO_OP_FMAD:
+   case PCO_OP_FMAD_POS:
       for (unsigned s = 0; s < 3; ++s)
          mad->src[s] = instr->src[s];
       return true;
@@ -205,8 +208,11 @@ emit_pair(pco_func *func, pco_instr *at, pco_instr *a, pco_instr *b)
    if (!to_mad(a, &ma) || !to_mad(b, &mb))
       return NULL;
 
-   if (!legalize_mad(a, &ma, 0) || !legalize_mad(b, &mb, 1)) {
-      if (!legalize_mad(b, &mb, 0) || !legalize_mad(a, &ma, 1))
+   if (ma.pos && mb.pos)
+      return NULL;
+
+   if (mb.pos || !legalize_mad(a, &ma, 0) || !legalize_mad(b, &mb, 1)) {
+      if (ma.pos || !legalize_mad(b, &mb, 0) || !legalize_mad(a, &ma, 1))
          return NULL;
 
       SWAP(a, b);
@@ -214,6 +220,19 @@ emit_pair(pco_func *func, pco_instr *at, pco_instr *a, pco_instr *b)
    }
 
    pco_builder bld = pco_builder_create(func, pco_cursor_before_instr(at));
+   if (ma.pos) {
+      return pco_fmad2_pos(&bld,
+                           a->dest[0],
+                           b->dest[0],
+                           ma.src[0],
+                           ma.src[1],
+                           ma.src[2],
+                           mb.src[0],
+                           mb.src[1],
+                           mb.src[2],
+                           .sat1 = mb.sat);
+   }
+
    return pco_fmad2(&bld,
                     a->dest[0],
                     b->dest[0],
@@ -323,7 +342,8 @@ static bool fit_srcs(pco_func *func, pco_block *block)
    bool progress = false;
 
    pco_foreach_instr_in_block (instr, block) {
-      if ((instr->op != PCO_OP_FMUL && instr->op != PCO_OP_FMAD) ||
+      if ((instr->op != PCO_OP_FMUL && instr->op != PCO_OP_FMAD &&
+           instr->op != PCO_OP_FMAD_POS) ||
           !can_pair(instr) || instr->src[0].flr || instr->src[1].flr ||
           srcs_fit(instr)) {
          continue;
@@ -400,8 +420,31 @@ bool pco_pair_alu(pco_shader *shader)
    return progress;
 }
 
+/** The x of a max(x, 0), or a null reference. */
+static pco_ref max_zero_src(pco_instr *instr)
+{
+   if (instr->op != PCO_OP_MAX || pco_instr_get_rpt(instr) > 1 ||
+       pco_instr_get_tst_type_main(instr) != PCO_TST_TYPE_MAIN_F32 ||
+       pco_instr_get_exec_cnd(instr) != PCO_EXEC_CND_E1_ZX ||
+       pco_instr_get_olchk(instr) || pco_instr_get_end(instr) ||
+       pco_instr_get_atom(instr) || !pco_ref_is_ssa(instr->dest[0])) {
+      return pco_ref_null();
+   }
+
+   for (unsigned s = 0; s < 2; ++s) {
+      if (pco_ref_is_ssa(instr->src[s]) &&
+          !pco_ref_has_mods_set(instr->src[s]) &&
+          pco_refs_are_equal(instr->src[!s], pco_zero, false)) {
+         return instr->src[s];
+      }
+   }
+
+   return pco_ref_null();
+}
+
 /**
- * \brief Folds fadd.sat(x, 0) into the instruction that computes x.
+ * \brief Folds fadd.sat(x, 0) and max(x, 0) into the instruction that computes
+ * x.
  *
  * \param[in,out] shader PCO shader.
  * \return True if the pass made progress.
@@ -439,6 +482,30 @@ bool pco_fold_sat(pco_shader *shader)
             writes[pdest->val] = instr;
          }
 
+         pco_ref pos_src = max_zero_src(instr);
+         if (!pco_ref_is_null(pos_src)) {
+            pco_instr *def = writes[pos_src.val];
+            struct mad_srcs mad;
+            if (!def || uses[pos_src.val] != 1 || !can_pair(def) ||
+                def->op == PCO_OP_FMAD_POS || pco_instr_get_sat(def) ||
+                def->parent_block != instr->parent_block ||
+                !to_mad(def, &mad)) {
+               continue;
+            }
+
+            pco_builder b =
+               pco_builder_create(func, pco_cursor_before_instr(def));
+            writes[instr->dest[0].val] = pco_fmad_pos(&b,
+                                                      instr->dest[0],
+                                                      mad.src[0],
+                                                      mad.src[1],
+                                                      mad.src[2]);
+            pco_instr_delete(def);
+            pco_instr_delete(instr);
+            progress = true;
+            continue;
+         }
+
          if (instr->op != PCO_OP_FADD || !is_plain_alu(instr) ||
              !pco_instr_get_sat(instr) || !pco_ref_is_ssa(instr->dest[0]) ||
              !pco_ref_is_ssa(instr->src[0]) ||
@@ -449,7 +516,7 @@ bool pco_fold_sat(pco_shader *shader)
 
          pco_instr *def = writes[instr->src[0].val];
          if (!def || uses[instr->src[0].val] != 1 || !is_plain_alu(def) ||
-             pco_instr_get_sat(def) ||
+             def->op == PCO_OP_FMAD_POS || pco_instr_get_sat(def) ||
              def->parent_block != instr->parent_block) {
             continue;
          }

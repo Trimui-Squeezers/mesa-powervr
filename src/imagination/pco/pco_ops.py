@@ -532,6 +532,10 @@ O_MBYP2 = hw_op('mbyp2', OM_ALU, 2, 2, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
 # Two independent fmads issued in phases 0 and 1 of the same instruction group.
 O_FMAD2 = hw_op('fmad2', OM_ALU + [OM_SAT, OM_SAT1], 2, 6, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG], [RM_ABS, RM_NEG, RM_FLR], [RM_ABS, RM_NEG], [RM_ABS, RM_NEG], [RM_ABS, RM_NEG, RM_FLR]])
 
+# As above, but with max(result, 0) for the first (or only) fmad.
+O_FMAD_POS = hw_op('fmad.pos', OM_ALU, 1, 3, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG], [RM_ABS, RM_NEG, RM_FLR]])
+O_FMAD2_POS = hw_op('fmad2.pos', OM_ALU + [OM_SAT, OM_SAT1], 2, 6, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG], [RM_ABS, RM_NEG, RM_FLR], [RM_ABS, RM_NEG], [RM_ABS, RM_NEG], [RM_ABS, RM_NEG, RM_FLR]])
+
 # 16-bit float sums of products.
 O_SOP_F16 = hw_op('sop.f16', OM_ALU + [OM_SAT], 1, 3)
 O_SOP_F16_A = hw_op('sop.f16.a', OM_ALU + [OM_SAT], 1, 3)
