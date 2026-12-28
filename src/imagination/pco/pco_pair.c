@@ -246,6 +246,265 @@ emit_pair(pco_func *func, pco_instr *at, pco_instr *a, pco_instr *b)
                     .sat1 = mb.sat);
 }
 
+/** Whether two instructions can be paired, not considering dependencies. */
+static bool pair_fits(pco_instr *a, pco_instr *b)
+{
+   for (unsigned order = 0; order < 2; ++order) {
+      struct mad_srcs ma, mb;
+      if (!to_mad(a, &ma) || !to_mad(b, &mb))
+         return false;
+
+      if (!mb.pos && legalize_mad(a, &ma, 0) && legalize_mad(b, &mb, 1))
+         return true;
+
+      SWAP(a, b);
+   }
+
+   return false;
+}
+
+/** Temps are in 4 banks, reading more than 4 of them takes another cycle. */
+static bool pair_needs_cycle(pco_instr *a, pco_instr *b)
+{
+   unsigned vals[6];
+   unsigned count = 0;
+
+   for (unsigned i = 0; i < 2; ++i) {
+      pco_instr *instr = i ? b : a;
+      pco_foreach_instr_src_ssa (psrc, instr) {
+         bool found = false;
+         for (unsigned v = 0; v < count; ++v)
+            found |= vals[v] == psrc->val;
+         if (!found)
+            vals[count++] = psrc->val;
+      }
+   }
+
+   return count > 4;
+}
+
+/** Longest chains to consider when reordering. */
+#define REORDER_MAX_INSTRS 512
+
+/** Whether an instruction only calculates SSA variables from others. */
+static bool can_reorder(pco_instr *instr)
+{
+   switch (instr->op) {
+   case PCO_OP_FADD:
+   case PCO_OP_FMUL:
+   case PCO_OP_FMAD:
+   case PCO_OP_FMAD_POS:
+   case PCO_OP_FRCP:
+   case PCO_OP_FRSQ:
+   case PCO_OP_FLOG:
+   case PCO_OP_FEXP:
+   case PCO_OP_MIN:
+   case PCO_OP_MAX:
+   case PCO_OP_BCMP:
+   case PCO_OP_SCMP:
+   case PCO_OP_BCSEL:
+   case PCO_OP_CSEL:
+   case PCO_OP_FADD_CSEL:
+   case PCO_OP_LOGICAL:
+   case PCO_OP_MBYP:
+   case PCO_OP_MOV:
+   case PCO_OP_COMP:
+   case PCO_OP_VEC:
+      break;
+
+   default:
+      return false;
+   }
+
+   if ((pco_instr_has_exec_cnd(instr) &&
+        pco_instr_get_exec_cnd(instr) != PCO_EXEC_CND_E1_ZX) ||
+       (pco_instr_has_olchk(instr) && pco_instr_get_olchk(instr)) ||
+       (pco_instr_has_end(instr) && pco_instr_get_end(instr)) ||
+       (pco_instr_has_atom(instr) && pco_instr_get_atom(instr)))
+      return false;
+
+   pco_foreach_instr_dest (pdest, instr) {
+      if (!pco_ref_is_ssa(*pdest))
+         return false;
+   }
+
+   pco_foreach_instr_src (psrc, instr) {
+      if (!pco_ref_is_ssa(*psrc) && !is_ro_reg(*psrc) &&
+          !pco_ref_is_imm(*psrc) && !pco_ref_is_null(*psrc))
+         return false;
+   }
+
+   return true;
+}
+
+struct reorder_node {
+   pco_instr *instr;
+   unsigned height; /** Groups that depend on it, in sequence. */
+   unsigned step; /** Group it has been put in, + 1. */
+   bool mad;
+   bool free; /** Doesn't take a group. */
+};
+
+/** Whether all sources have been calculated before the given step. */
+static bool reorder_ready(struct reorder_node *nodes,
+                          struct reorder_node *node,
+                          const unsigned *index,
+                          unsigned step)
+{
+   pco_foreach_instr_src_ssa (psrc, node->instr) {
+      unsigned def = index[psrc->val];
+      if (def && (!nodes[def - 1].step || nodes[def - 1].step > step))
+         return false;
+   }
+
+   return true;
+}
+
+/**
+ * Reorders consecutive instructions so that as many as possible can be paired.
+ *
+ * All groups take the same time. Those that can't be paired always need their
+ * own, so do them as soon as possible: it only adds to the choice of mads.
+ */
+static void
+reorder_instrs(struct reorder_node *nodes, unsigned count, unsigned *index)
+{
+   pco_instr *last = nodes[count - 1].instr;
+
+   for (unsigned n = 0; n < count; ++n) {
+      pco_foreach_instr_dest_ssa (pdest, nodes[n].instr) {
+         index[pdest->val] = n + 1;
+      }
+   }
+
+   for (unsigned n = count; n-- > 0;) {
+      unsigned height = nodes[n].height + !nodes[n].free;
+      nodes[n].height = height;
+      pco_foreach_instr_src_ssa (psrc, nodes[n].instr) {
+         unsigned def = index[psrc->val];
+         if (def)
+            nodes[def - 1].height = MAX2(nodes[def - 1].height, height);
+      }
+   }
+
+   struct list_head *head = last->link.next;
+   pco_instr **order = ralloc_array(NULL, pco_instr *, count);
+   unsigned num = 0;
+
+   for (unsigned step = 1; num < count; ++step) {
+      struct reorder_node *first = NULL;
+      struct reorder_node *second = NULL;
+
+      /* Results of these are available right away. */
+      for (unsigned n = 0; n < count; ++n) {
+         if (nodes[n].free && !nodes[n].step &&
+             reorder_ready(nodes, &nodes[n], index, step)) {
+            nodes[n].step = step;
+            order[num++] = nodes[n].instr;
+         }
+      }
+
+      for (unsigned n = 0; n < count; ++n) {
+         struct reorder_node *node = &nodes[n];
+         if (node->step || node->free ||
+             !reorder_ready(nodes, node, index, step))
+            continue;
+
+         if (!first || (first->mad && !node->mad) ||
+             (first->mad == node->mad && node->height > first->height))
+            first = node;
+      }
+
+      if (!first)
+         continue;
+
+      if (first->mad) {
+         bool second_slow = false;
+         for (unsigned n = 0; n < count; ++n) {
+            struct reorder_node *node = &nodes[n];
+            if (node == first || node->step || !node->mad ||
+                !reorder_ready(nodes, node, index, step) ||
+                !pair_fits(first->instr, node->instr))
+               continue;
+
+            bool slow = pair_needs_cycle(first->instr, node->instr);
+            if (!second || (second_slow && !slow) ||
+                (second_slow == slow && node->height > second->height)) {
+               second = node;
+               second_slow = slow;
+            }
+         }
+      }
+
+      first->step = step + 1;
+      order[num++] = first->instr;
+      if (second) {
+         second->step = step + 1;
+         order[num++] = second->instr;
+      }
+   }
+
+   for (unsigned n = 0; n < count; ++n) {
+      pco_foreach_instr_dest_ssa (pdest, nodes[n].instr) {
+         index[pdest->val] = 0;
+      }
+   }
+
+   for (unsigned n = 0; n < count; ++n) {
+      list_del(&order[n]->link);
+      list_addtail(&order[n]->link, head);
+   }
+
+   ralloc_free(order);
+}
+
+/** Whether instances wait for something else than iterations. */
+static bool has_waits(pco_func *func)
+{
+   pco_foreach_instr_in_func (instr, func) {
+      if (instr->op == PCO_OP_DITR || instr->op == PCO_OP_DITRP)
+         continue;
+
+      pco_foreach_instr_src (psrc, instr) {
+         if (pco_ref_is_drc(*psrc))
+            return true;
+      }
+   }
+
+   return false;
+}
+
+static void reorder_block(pco_func *func, pco_block *block)
+{
+   void *mem_ctx = ralloc_context(NULL);
+   struct reorder_node *nodes =
+      rzalloc_array_size(mem_ctx, sizeof(*nodes), REORDER_MAX_INSTRS);
+   unsigned *index =
+      rzalloc_array_size(mem_ctx, sizeof(*index), func->next_ssa);
+   unsigned count = 0;
+
+   pco_foreach_instr_in_block_safe (instr, block) {
+      bool reorder = can_reorder(instr);
+      if (count && (!reorder || count == REORDER_MAX_INSTRS)) {
+         reorder_instrs(nodes, count, index);
+         count = 0;
+      }
+
+      if (reorder) {
+         nodes[count++] = (struct reorder_node){
+            .instr = instr,
+            .mad = can_pair(instr),
+            .free = instr->op == PCO_OP_COMP || instr->op == PCO_OP_VEC,
+         };
+      }
+   }
+
+   if (count)
+      reorder_instrs(nodes, count, index);
+
+   ralloc_free(mem_ctx);
+}
+
 static bool pair_block(pco_func *func, pco_block *block, struct pair_def *defs)
 {
    bool progress = false;
@@ -539,6 +798,13 @@ bool pco_pair_alu(pco_shader *shader)
    pco_foreach_func_in_shader (func, shader) {
       pco_foreach_block_in_func (block, func) {
          progress |= fit_srcs(func, block);
+      }
+
+      /* This needs more temps, which only matters with waits. */
+      if (shader->stage == MESA_SHADER_FRAGMENT && !has_waits(func)) {
+         pco_foreach_block_in_func (block, func) {
+            reorder_block(func, block);
+         }
       }
 
       struct pair_def *defs =

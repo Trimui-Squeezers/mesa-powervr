@@ -1922,7 +1922,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
  * 17th and 25th temp. Others run at the same speed with 16 to 48.
  */
 #define PCO_RA_TEMP_BLOCK_SIZE 8U
-#define PCO_RA_TEMPS_NO_WAITS 32U
+#define PCO_RA_TEMPS_NO_WAITS 48U
 /* The 9th temp makes hardly any difference, but fences do. */
 #define PCO_RA_TEMPS_ITERATIONS 16U
 
@@ -2056,8 +2056,10 @@ bool pco_ra(pco_shader *shader)
             progress |= pco_ra_func(func, &ctx);
          }
 
-         if (ctx.state == PCO_RA_CTX_STATE_OPTIMAL)
-            ctx.allocable_temps = opt_temps;
+         if (ctx.state == PCO_RA_CTX_STATE_OPTIMAL) {
+            /* More of them make it easier to avoid bank collisions. */
+            ctx.allocable_temps = MAX2(opt_temps, MIN2(min_temps, max_temps));
+         }
       }
 
       while (ctx.state != PCO_RA_CTX_STATE_DONE) {
