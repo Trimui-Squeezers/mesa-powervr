@@ -1112,6 +1112,23 @@ pieces=[
    # sngl
    ('sngl_op', (0, '3:0')),
 
+   ## F16SOP (raw bytes, see F16SOP below)
+   ('sop1', (1, '7:0')),
+   ('sop2', (2, '7:0')),
+   ('sop3', (3, '7:0')),
+   ('sop4', (4, '7:0')),
+   ('sop6', (6, '7:0')),
+   ('sop7', (7, '7:0')),
+   ('sop8', (8, '7:0')),
+   ('sop9', (9, '7:0')),
+   ('sop10', (10, '7:0')),
+   ('sop11', (11, '7:0')),
+   ('sop12', (12, '7:0')),
+   ('sop13', (13, '7:0')),
+   ('sop5', (5, '7:2')),
+   ('sop5_sat1', (5, '1')),
+   ('sop5_sat0', (5, '0')),
+
    ## RED
    ('red_part', (1, '7')),
    ('iter', (1, '6:4')),
@@ -1202,6 +1219,23 @@ pieces=[
 fields=[
    ('main_op', (F_MAIN_OP, ['main_op'])),
    ('ext0', (F_BOOL, ['ext0'])),
+
+   # f16sop
+   ('sop1', (F_UINT8, ['sop1'])),
+   ('sop2', (F_UINT8, ['sop2'])),
+   ('sop3', (F_UINT8, ['sop3'])),
+   ('sop4', (F_UINT8, ['sop4'])),
+   ('sop6', (F_UINT8, ['sop6'])),
+   ('sop7', (F_UINT8, ['sop7'])),
+   ('sop8', (F_UINT8, ['sop8'])),
+   ('sop9', (F_UINT8, ['sop9'])),
+   ('sop10', (F_UINT8, ['sop10'])),
+   ('sop11', (F_UINT8, ['sop11'])),
+   ('sop12', (F_UINT8, ['sop12'])),
+   ('sop13', (F_UINT8, ['sop13'])),
+   ('sop5', (F_UINT6, ['sop5'])),
+   ('sop5_sat1', (F_BOOL, ['sop5_sat1'])),
+   ('sop5_sat0', (F_BOOL, ['sop5_sat0'])),
 
    # fadd/fadd.lp/fmul/fmul.lp
    ('sat_fam', (F_BOOL, ['sat_fam'])),
@@ -1381,7 +1415,38 @@ field_mappings=[
 ])
 
 # F16SOP
-# TODO
+#
+# The layout isn't documented; only the forms that are used have been verified
+# on hardware. Selectors are 4 bits (F16: 0/1 = S0.e0/e1, 10/11 = S1.e0/e1,
+# 3/4 = S2.e0/e1, 7 = zero; F32: 0 = S0, 2 = S1, 3 = S2; U8: 8..11 = S0.e0..e3).
+#
+# Sum of products: w0.e0 = a*e + b*f, w0.e1 = c*g + d*h.
+# U8MAD: w0.e0..e3 = a*b + c for each, with UNORM8 outputs.
+# Disabling c still evaluates c * 0, so it also has to select zero or a NaN/Inf
+# bit pattern in the selected source ends up in the result.
+def f16sop(name, bytes, sat=(0, 0)):
+   assert bytes[0] == 0x94
+   maps = [('main_op', 'main_op', 'sngl'), ('ext0', 'ext0', 1), ('sngl_op', 'sngl_op', 'f16sop')]
+   for i, byte in enumerate(bytes[1:], 1):
+      if i == 5:
+         maps += [('sop5', 'sop5', byte >> 2)]
+         maps += [(f'sop5_sat{n}', f'sop5_sat{n}') if sat[n] else (f'sop5_sat{n}', f'sop5_sat{n}', 0) for n in (0, 1)]
+      else:
+         maps += [(f'sop{i}', f'sop{i}', byte)]
+   return bit_struct(name=name, bit_set=I_MAIN, field_mappings=maps)
+
+# w0 = f16(s0 * s2), f16(s1 * s2); sat clamps s0 and s1.
+I_SOP_F16 = f16sop('sop_f16', bytes.fromhex('940727a0008037370000'), sat=(1, 1))
+# w0 = f16(s0 * s2), f16(s2); sat clamps s0. s1 is unused.
+I_SOP_F16_A = f16sop('sop_f16_a', bytes.fromhex('940777a8008037370000'), sat=(1, 0))
+
+# s0 = dst (UNORM8), s1 = f16(src.r, src.g), s2 = f16(src.b, src.a)
+I_SOP_U8_PACK = f16sop('sop_u8_pack', bytes.fromhex('9477777f06c03a4b000000777700')) # src
+I_SOP_U8_ADD = f16sop('sop_u8_add', bytes.fromhex('9477770f06c0a8490000073abb00')) # src + dst
+I_SOP_U8_MUL = f16sop('sop_u8_mul', bytes.fromhex('943a4b7006c0a8b900000f777700')) # src * dst
+I_SOP_U8_OVER = f16sop('sop_u8_over', bytes.fromhex('9444b40f06c0a8490000873abb00')) # src + dst * (1 - src.a)
+I_SOP_U8_DSTA = f16sop('sop_u8_dsta', bytes.fromhex('9477477f06c0a8b900000f777700')) # dst.rgb, dst.a * (1 - src.a)
+I_SOP_U8_OVER_A2 = f16sop('sop_u8_over_a2', bytes.fromhex('9444440706c0a8490000073abb00')) # src.rgb + dst.rgb * (1 - src.a), src.a^2 + dst.a
 
 # GCMP
 I_GCMP = bit_struct(

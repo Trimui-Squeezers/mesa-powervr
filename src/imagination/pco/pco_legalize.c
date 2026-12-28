@@ -884,8 +884,8 @@ static bool try_legalize_ditr_fence(pco_instr *instr)
    pco_builder b =
       pco_builder_create(instr->parent_func, pco_cursor_after_instr(instr));
 
-   /* Always insert a post-fence to enforce WDF ordering. */
-   pco_fence(&b);
+   if (PCO_DEBUG(DITR_FENCE))
+      pco_fence(&b);
 
    if (ditr_needs_pre_fence(instr)) {
       b.cursor = pco_cursor_before_instr(instr);

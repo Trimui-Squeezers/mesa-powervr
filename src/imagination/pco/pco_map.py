@@ -926,6 +926,29 @@ encode_map(O_FMAD,
    ]
 )
 
+encode_map(O_SOP_F16,
+   encodings=[(I_SOP_F16, [('sop5_sat0', OM_SAT), ('sop5_sat1', OM_SAT)])],
+   op_ref_maps=[('0', ['ft0'], ['s0', 's1', 's2'])]
+)
+
+encode_map(O_SOP_F16_A,
+   encodings=[(I_SOP_F16_A, [('sop5_sat0', OM_SAT)])],
+   op_ref_maps=[('0', ['ft0'], ['s0', 's1', 's2'])]
+)
+
+for op, isa_op in (
+   (O_SOP_U8_PACK, I_SOP_U8_PACK),
+   (O_SOP_U8_ADD, I_SOP_U8_ADD),
+   (O_SOP_U8_MUL, I_SOP_U8_MUL),
+   (O_SOP_U8_OVER, I_SOP_U8_OVER),
+   (O_SOP_U8_DSTA, I_SOP_U8_DSTA),
+   (O_SOP_U8_OVER_A2, I_SOP_U8_OVER_A2),
+):
+   encode_map(op,
+      encodings=[(isa_op, [])],
+      op_ref_maps=[('0', ['ft0'], ['s0', 's1', 's2'])]
+   )
+
 encode_map(O_FRCP,
    encodings=[
       (I_SNGL_EXT, [
@@ -1964,6 +1987,37 @@ group_map(O_FMAD,
    iss=[('is[4]', 'ft0')],
    dests=[('w[0]', ('0', DEST(0)), 'ft0')]
 )
+
+for op in (
+   O_SOP_F16,
+   O_SOP_F16_A,
+   O_SOP_U8_PACK,
+   O_SOP_U8_ADD,
+   O_SOP_U8_MUL,
+   O_SOP_U8_OVER,
+   O_SOP_U8_DSTA,
+   O_SOP_U8_OVER_A2,
+):
+   group_map(op,
+      hdr=(I_IGRP_HDR_MAIN, [
+         ('oporg', 'p0'),
+         ('olchk', OM_OLCHK),
+         ('w1p', False),
+         ('w0p', True),
+         ('cc', OM_EXEC_CND),
+         ('end', OM_END),
+         ('atom', OM_ATOM),
+         ('rpt', OM_RPT)
+      ]),
+      enc_ops=[('0', op)],
+      srcs=[
+         ('s[0]', ('0', SRC(0)), 's0'),
+         ('s[1]', ('0', SRC(1)), 's1'),
+         ('s[2]', ('0', SRC(2)), 's2'),
+      ],
+      iss=[('is[4]', 'ft0')],
+      dests=[('w[0]', ('0', DEST(0)), 'ft0')]
+   )
 
 group_map(O_FRCP,
    hdr=(I_IGRP_HDR_MAIN, [
@@ -3170,6 +3224,39 @@ group_map(O_MBYP2,
    srcs=[
       ('s[0]', ('0', SRC(0)), 's0'),
       ('s[3]', ('1', SRC(0)), 's3')
+   ],
+   iss=[
+      ('is[4]', 'ft0'),
+      ('is[5]', 'ft1'),
+   ],
+   dests=[
+      ('w[0]', ('0', DEST(0)), 'ft0'),
+      ('w[1]', ('1', DEST(0)), 'ft1'),
+   ]
+)
+
+group_map(O_FMAD2,
+   hdr=(I_IGRP_HDR_MAIN, [
+      ('oporg', 'p0_p1'),
+      ('olchk', OM_OLCHK),
+      ('w1p', True),
+      ('w0p', True),
+      ('cc', OM_EXEC_CND),
+      ('end', OM_END),
+      ('atom', OM_ATOM),
+      ('rpt', OM_RPT)
+   ]),
+   enc_ops=[
+      ('0', O_FMAD, [DEST(0)], [SRC(0), SRC(1), SRC(2)], [(OM_SAT, OM_SAT)]),
+      ('1', O_FMAD, [DEST(1)], [SRC(3), SRC(4), SRC(5)], [(OM_SAT, OM_SAT1)])
+   ],
+   srcs=[
+      ('s[0]', ('0', SRC(0)), 's0'),
+      ('s[1]', ('0', SRC(1)), 's1'),
+      ('s[2]', ('0', SRC(2)), 's2'),
+      ('s[3]', ('1', SRC(0)), 's3'),
+      ('s[4]', ('1', SRC(1)), 's4'),
+      ('s[5]', ('1', SRC(2)), 's5')
    ],
    iss=[
       ('is[4]', 'ft0'),

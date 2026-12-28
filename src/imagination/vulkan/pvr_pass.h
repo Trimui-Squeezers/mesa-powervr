@@ -125,6 +125,9 @@ struct pvr_render_pass {
     * pvr_render_pass::multiview_enabled.
     */
    bool multiview_enabled;
+
+   /* Whether an external dependency makes geometry wait for fragment work. */
+   bool frag_to_geom_dep;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_render_pass,

@@ -155,6 +155,7 @@ OM_EXEC_CND = op_mod_enum('exec_cnd', [
 ], print_early=True, unset=True)
 OM_RPT = op_mod('rpt', BaseType.uint, print_early=True, nzdefault=1, unset=True)
 OM_SAT = op_mod('sat', BaseType.bool)
+OM_SAT1 = op_mod('sat1', BaseType.bool)
 OM_LP = op_mod('lp', BaseType.bool)
 OM_SCALE = op_mod('scale', BaseType.bool)
 OM_ROUNDZERO = op_mod('roundzero', BaseType.bool)
@@ -527,6 +528,19 @@ O_LOGICAL_ATOMIC = hw_op('logical.atomic', OM_ALU_ATOMEXT + [OM_LOGIOP], 2, 2, [
 O_FLUSH_P0 = hw_op('flush.p0', [OM_EXEC_CND, OM_END])
 
 O_MBYP2 = hw_op('mbyp2', OM_ALU, 2, 2, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
+
+# Two independent fmads issued in phases 0 and 1 of the same instruction group.
+O_FMAD2 = hw_op('fmad2', OM_ALU + [OM_SAT, OM_SAT1], 2, 6, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG], [RM_ABS, RM_NEG, RM_FLR], [RM_ABS, RM_NEG], [RM_ABS, RM_NEG], [RM_ABS, RM_NEG, RM_FLR]])
+
+# 16-bit float sums of products.
+O_SOP_F16 = hw_op('sop.f16', OM_ALU + [OM_SAT], 1, 3)
+O_SOP_F16_A = hw_op('sop.f16.a', OM_ALU + [OM_SAT], 1, 3)
+O_SOP_U8_PACK = hw_op('sop.u8.pack', OM_ALU, 1, 3)
+O_SOP_U8_ADD = hw_op('sop.u8.add', OM_ALU, 1, 3)
+O_SOP_U8_MUL = hw_op('sop.u8.mul', OM_ALU, 1, 3)
+O_SOP_U8_OVER = hw_op('sop.u8.over', OM_ALU, 1, 3)
+O_SOP_U8_DSTA = hw_op('sop.u8.dsta', OM_ALU, 1, 3)
+O_SOP_U8_OVER_A2 = hw_op('sop.u8.over.a2', OM_ALU, 1, 3)
 
 # Pseudo-ops (unmapped).
 O_FNEG = pseudo_op('fneg', OM_ALU, 1, 1)

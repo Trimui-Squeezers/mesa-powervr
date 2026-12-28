@@ -70,6 +70,13 @@ enum pco_debug {
    PCO_DEBUG_RA_FORCE_SPILL = BITFIELD64_BIT(6),
    PCO_DEBUG_RA_SKIP_OPT = BITFIELD64_BIT(7),
    PCO_DEBUG_NO_DMA_CACHE = BITFIELD64_BIT(8),
+   PCO_DEBUG_NO_PAIR = BITFIELD64_BIT(9),
+   PCO_DEBUG_DITR_FENCE = BITFIELD64_BIT(10),
+   PCO_DEBUG_NO_UBO_PUSH = BITFIELD64_BIT(11),
+   PCO_DEBUG_NO_PIXOUT = BITFIELD64_BIT(12),
+   PCO_DEBUG_NO_SOP = BITFIELD64_BIT(13),
+   PCO_DEBUG_NO_POST_RA = BITFIELD64_BIT(14),
+   PCO_DEBUG_NO_IMM_PUSH = BITFIELD64_BIT(15),
 };
 
 extern uint64_t pco_debug;
@@ -1805,6 +1812,13 @@ bool pco_const_imms(pco_shader *shader);
 bool pco_bool(pco_shader *shader);
 bool pco_cf(pco_shader *shader);
 bool pco_dce(pco_shader *shader);
+bool pco_nir_push_ubos(nir_shader *shader, pco_common_data *common);
+bool pco_fold_sat(pco_shader *shader);
+bool pco_opt_pixout(pco_shader *shader);
+bool pco_opt_sop(pco_shader *shader);
+bool pco_pair_alu(pco_shader *shader);
+
+bool pco_post_ra_opt(pco_shader *shader);
 bool pco_post_ra_legalize(pco_shader *shader);
 bool pco_pre_ra_legalize(pco_shader *shader);
 bool pco_end(pco_shader *shader);

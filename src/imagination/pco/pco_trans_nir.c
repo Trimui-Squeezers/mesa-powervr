@@ -2669,9 +2669,11 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
       break;
 
    case nir_intrinsic_load_preamble:
+      /* Internal shaders use absolute registers and don't push UBO data. */
       instr = pco_mov(&tctx->b,
                       dest,
-                      pco_ref_hwreg_vec(nir_intrinsic_base(intr),
+                      pco_ref_hwreg_vec(tctx->shader->data.common.ubo_push.range.start +
+                                           nir_intrinsic_base(intr),
                                         PCO_REG_CLASS_SHARED,
                                         pco_ref_get_chans(dest)),
                       .rpt = pco_ref_get_chans(dest));

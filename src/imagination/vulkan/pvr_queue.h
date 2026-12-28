@@ -38,6 +38,20 @@ struct pvr_queue {
 
    struct vk_sync *last_job_signal_sync[PVR_JOB_TYPE_MAX];
    struct vk_sync *next_job_wait_sync[PVR_JOB_TYPE_MAX];
+
+   /* Signaled once everything from earlier submissions is complete. The first
+    * job of each type in a submission waits for it; the types that still have
+    * to do so are in prev_submits_pending.
+    */
+   struct vk_sync *prev_submits_sync;
+
+   /* The part of prev_submits_sync that geometry has to wait for if there is no
+    * dependency on fragment work: anything but fragment jobs.
+    */
+   struct vk_sync *prev_submits_geom_sync;
+   bool frag_to_geom_dep;
+
+   uint32_t prev_submits_pending;
 };
 
 VK_DEFINE_HANDLE_CASTS(pvr_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)

@@ -54,6 +54,27 @@ static inline unsigned calc_da(pco_igrp *igrp)
    return da;
 }
 
+static inline bool is_sop(const pco_instr *instr)
+{
+   if (!instr)
+      return false;
+
+   switch (instr->op) {
+   case PCO_OP_SOP_F16:
+   case PCO_OP_SOP_F16_A:
+   case PCO_OP_SOP_U8_PACK:
+   case PCO_OP_SOP_U8_ADD:
+   case PCO_OP_SOP_U8_MUL:
+   case PCO_OP_SOP_U8_OVER:
+   case PCO_OP_SOP_U8_DSTA:
+   case PCO_OP_SOP_U8_OVER_A2:
+      return true;
+
+   default:
+      return false;
+   }
+}
+
 /**
  * \brief Calculates the lengths for an instruction group.
  *
@@ -69,6 +90,12 @@ static inline void calc_lengths(pco_igrp *igrp, unsigned *offset_bytes)
 
    igrp->enc.len.lower_srcs = pco_src_bytes(igrp->variant.lower_src);
    total_length += igrp->enc.len.lower_srcs;
+
+   /* The upper source field is implied by the instruction and is normally there
+    * even if it is unused, but not with the three source forms of F16SOP.
+    */
+   if (is_sop(igrp->instrs[PCO_OP_PHASE_0]))
+      igrp->variant.upper_src = PCO_SRC_NONE;
 
    igrp->enc.len.upper_srcs = pco_src_bytes(igrp->variant.upper_src);
    total_length += igrp->enc.len.upper_srcs;

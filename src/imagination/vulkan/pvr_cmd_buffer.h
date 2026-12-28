@@ -220,6 +220,9 @@ struct pvr_sub_cmd_gfx {
 
    bool wait_on_previous_transfer;
 
+   /* See pvr_render_pass::frag_to_geom_dep. */
+   bool frag_to_geom_dep;
+
    bool has_depth_feedback;
 
    uint32_t view_mask;

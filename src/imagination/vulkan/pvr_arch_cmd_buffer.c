@@ -2877,6 +2877,9 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
                                isp_max_tiles_in_flight,
                                1);
       sub_cmd->gfx.rstate = state->render_pass_info.rstate;
+      sub_cmd->gfx.frag_to_geom_dep =
+         state->render_pass_info.pass &&
+         state->render_pass_info.pass->frag_to_geom_dep;
       sub_cmd->gfx.empty_cmd = true;
       sub_cmd->gfx.geom_only = !pvr_cmd_buffer_in_render_pass(cmd_buffer);
 
@@ -5797,6 +5800,53 @@ static VkResult pvr_flush_push_descriptors(
    return VK_SUCCESS;
 }
 
+/**
+ * \brief Gets the source of a uniform buffer range that is loaded into shareds.
+ *
+ * \param[in] desc_state Bound descriptor sets.
+ * \param[in] range Uniform buffer range.
+ * \param[out] size_in_dwords_out Number of dwords that may be read.
+ * \return Device address to load from.
+ */
+static uint64_t
+pvr_get_ubo_push_source(const struct pvr_descriptor_state *desc_state,
+                        const pco_ubo_push_range *range,
+                        uint32_t *size_in_dwords_out)
+{
+   const struct pvr_descriptor_set *set = desc_state->sets[range->desc_set];
+   assert(set);
+
+   const struct pvr_descriptor_set_layout_binding *binding =
+      &set->layout->bindings[range->binding];
+
+   struct pvr_buffer_descriptor desc;
+   if (binding->dynamic_buffer_idx != ~0)
+      desc = set->dynamic_buffers[binding->dynamic_buffer_idx];
+   else
+      memcpy(&desc, (uint8_t *)set->mapping + binding->offset, sizeof(desc));
+
+   const uint64_t base = desc.addr + desc.offset;
+   const uint32_t offset = PVR_DW_TO_BYTES(range->offset);
+
+   *size_in_dwords_out = range->count;
+
+   /* Null buffers point to the zero page, which covers any range. */
+   if (!desc.size)
+      return base + offset;
+
+   /* Loads that the shader doesn't execute may be out of bounds: only read what
+    * is bound. At least one dword has to be read.
+    */
+   if (offset + sizeof(uint32_t) > desc.size) {
+      *size_in_dwords_out = 1;
+      return base;
+   }
+
+   *size_in_dwords_out =
+      MIN2(range->count, (desc.size - offset) / sizeof(uint32_t));
+   return base + offset;
+}
+
 static VkResult pvr_setup_descriptor_mappings(
    struct pvr_cmd_buffer *const cmd_buffer,
    enum pvr_stage_allocation stage,
@@ -5832,6 +5882,9 @@ static VkResult pvr_setup_descriptor_mappings(
 
    entries = (uint8_t *)pds_info->entries;
 
+   /* Size override for the DMA described by the next literal, 0 if unused. */
+   uint32_t dma_size_in_dwords = 0;
+
    switch (stage) {
    case PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY:
       desc_state = &cmd_buffer->state.gfx_desc_state;
@@ -5862,8 +5915,17 @@ static VkResult pvr_setup_descriptor_mappings(
          const struct pvr_const_map_entry_literal32 *const literal =
             (struct pvr_const_map_entry_literal32 *)entries;
 
+         uint32_t literal_value = literal->literal_value;
+         if (dma_size_in_dwords) {
+            literal_value &= PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTD_SRC1_BSIZE_CLRMSK;
+            literal_value |=
+               dma_size_in_dwords
+               << PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTD_SRC1_BSIZE_SHIFT;
+            dma_size_in_dwords = 0;
+         }
+
          PVR_WRITE(dword_buffer,
-                   literal->literal_value,
+                   literal_value,
                    literal->const_offset,
                    pds_info->data_size_in_dwords);
 
@@ -5945,6 +6007,26 @@ static VkResult pvr_setup_descriptor_mappings(
 
             PVR_WRITE(qword_buffer,
                       state->push_consts[stage].dev_addr.addr,
+                      special_buff_entry->const_offset,
+                      pds_info->data_size_in_dwords);
+            break;
+         }
+
+         case PVR_BUFFER_TYPE_COMPILE_TIME:
+            PVR_WRITE(qword_buffer,
+                      descriptor_state->static_consts->dev_addr.addr,
+                      special_buff_entry->const_offset,
+                      pds_info->data_size_in_dwords);
+            break;
+
+         case PVR_BUFFER_TYPE_UBO_PUSH: {
+            const uint64_t addr = pvr_get_ubo_push_source(
+               desc_state,
+               &data->common.ubo_push.ranges[special_buff_entry->data],
+               &dma_size_in_dwords);
+
+            PVR_WRITE(qword_buffer,
+                      addr,
                       special_buff_entry->const_offset,
                       pds_info->data_size_in_dwords);
             break;

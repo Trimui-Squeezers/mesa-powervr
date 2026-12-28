@@ -42,6 +42,13 @@ static const struct debug_named_value pco_debug_options[] = {
      PCO_DEBUG_RA_SKIP_OPT,
      "Skip attempting to allocate temps with the optimal amount during RA." },
    { "no_dma_cache", PCO_DEBUG_NO_DMA_CACHE, "Disable DMA cache." },
+   { "no_pair", PCO_DEBUG_NO_PAIR, "Disable ALU instruction pairing." },
+   { "no_ubo_push", PCO_DEBUG_NO_UBO_PUSH, "Don't load UBO data into shareds." },
+   { "no_pixout", PCO_DEBUG_NO_PIXOUT, "Don't access pixel outputs directly." },
+   { "no_sop", PCO_DEBUG_NO_SOP, "Don't use F16SOP." },
+   { "no_imm_push", PCO_DEBUG_NO_IMM_PUSH, "Don't load immediates into shareds." },
+   { "no_post_ra", PCO_DEBUG_NO_POST_RA, "Don't optimize after RA." },
+   { "ditr_fence", PCO_DEBUG_DITR_FENCE, "Always fence after DITR(P)." },
    DEBUG_NAMED_VALUE_END,
 };
 

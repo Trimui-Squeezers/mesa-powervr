@@ -870,6 +870,21 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
           dep->srcSubpass != dep->dstSubpass) {
          pass->subpasses[dep->dstSubpass].dep_count++;
       }
+
+      if (dep->srcSubpass == VK_SUBPASS_EXTERNAL ||
+          dep->dstSubpass == VK_SUBPASS_EXTERNAL) {
+         const VkMemoryBarrier2 *barrier =
+            vk_find_struct_const(dep->pNext, MEMORY_BARRIER_2);
+         const VkPipelineStageFlags2 src_mask =
+            barrier ? barrier->srcStageMask : dep->srcStageMask;
+         const VkPipelineStageFlags2 dst_mask =
+            barrier ? barrier->dstStageMask : dep->dstStageMask;
+
+         if ((pvr_stage_mask_src(src_mask) & PVR_PIPELINE_STAGE_FRAG_BIT) &&
+             (pvr_stage_mask_dst(dst_mask) & PVR_PIPELINE_STAGE_GEOM_BIT)) {
+            pass->frag_to_geom_dep = true;
+         }
+      }
    }
 
    /* Multiview is considered enabled for all subpasses when the viewMask

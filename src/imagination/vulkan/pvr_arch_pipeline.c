@@ -544,6 +544,36 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
       };
    }
 
+   for (unsigned u = 0; u < data->common.ubo_push.range_count; ++u) {
+      const pco_ubo_push_range *range = &data->common.ubo_push.ranges[u];
+
+      program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
+         .type = PVR_BUFFER_TYPE_UBO_PUSH,
+         .size_in_dwords = range->count,
+         .destination = data->common.ubo_push.range.start + range->start,
+         .buffer_id = u,
+      };
+   }
+
+   if (data->common.imm_consts.count > 0) {
+      const uint32_t size = PVR_DW_TO_BYTES(data->common.imm_consts.count);
+
+      result = pvr_gpu_upload(device,
+                              device->heaps.general_heap,
+                              data->common.imm_data,
+                              size,
+                              sizeof(uint32_t) * 4,
+                              &descriptor_state->static_consts);
+      if (result != VK_SUCCESS)
+         goto err_free_entries;
+
+      program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
+         .type = PVR_BUFFER_TYPE_COMPILE_TIME,
+         .size_in_dwords = data->common.imm_consts.count,
+         .destination = data->common.imm_consts.start,
+      };
+   }
+
    if (stage == MESA_SHADER_FRAGMENT && data->fs.blend_consts.count > 0) {
       program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
          .type = PVR_BUFFER_TYPE_BLEND_CONSTS,
@@ -2499,6 +2529,18 @@ static void pvr_init_descriptors(pco_data *data,
 
          binding_data->is_inline_ubo = layout_binding->type ==
                                        VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+
+         /* The descriptor is read when recording a draw, so it has to be written
+          * and valid by then.
+          */
+         binding_data->can_push_ubo =
+            (layout_binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+             layout_binding->type ==
+                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) &&
+            !(layout_binding->flags &
+              (VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+               VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+               VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT));
       }
    }
 }
@@ -2630,6 +2672,11 @@ static void pvr_setup_descriptors(pco_data *data,
       };
 
       data->common.shareds += count;
+   }
+
+   if (data->common.ubo_push.range.count > 0) {
+      data->common.ubo_push.range.start = data->common.shareds;
+      data->common.shareds += data->common.ubo_push.range.count;
    }
 
    if (data->common.uses.point_sampler) {
@@ -2814,7 +2861,6 @@ static void pvr_postprocess_shader_data(pco_data *data,
 
    pvr_setup_descriptors(data, nir, layout);
 
-   /* TODO: common things, like large constants being put into shareds. */
 }
 
 static void pvr_early_init_shader_data(pco_data *data,
@@ -2828,6 +2874,8 @@ static void pvr_early_init_shader_data(pco_data *data,
       device->vk.enabled_features.robustBufferAccess;
 
    data->common.null_descriptor = device->vk.enabled_features.nullDescriptor;
+
+   data->common.can_push_imms = true;
 
    data->common.image_2d_view_of_3d =
       device->vk.enabled_features.image2DViewOf3D;

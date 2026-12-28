@@ -164,6 +164,45 @@ inline static const struct const_reg_def *constreg_lookup(uint32_t imm)
 }
 
 /**
+ * \brief Gets a shared register that is loaded with an immediate.
+ *
+ * \param[in,out] shader PCO shader.
+ * \param[in] imm The immediate.
+ * \param[out] reg The shared register.
+ * \return False if there is none.
+ */
+static bool get_imm_shared(pco_shader *shader, uint32_t imm, pco_ref *reg)
+{
+   pco_common_data *common = &shader->data.common;
+   pco_range *range = &common->imm_consts;
+   unsigned i;
+
+   if (!common->can_push_imms || PCO_DEBUG(NO_IMM_PUSH))
+      return false;
+
+   for (i = 0; i < range->count; ++i) {
+      if (common->imm_data[i] == imm)
+         break;
+   }
+
+   if (i == range->count) {
+      if (range->count == PCO_MAX_IMM_CONSTS ||
+          common->shareds >= PCO_MAX_IMM_CONST_SHAREDS) {
+         return false;
+      }
+
+      if (!range->count)
+         range->start = common->shareds;
+
+      common->imm_data[range->count++] = imm;
+      ++common->shareds;
+   }
+
+   *reg = pco_ref_hwreg(range->start + i, PCO_REG_CLASS_SHARED);
+   return true;
+}
+
+/**
  * \brief Converts immediates into constant register lookups where possible.
  *
  * \param[in,out] shader PCO shader.
@@ -181,8 +220,20 @@ bool pco_const_imms(pco_shader *shader)
          const struct const_reg_def *const_reg_def =
             constreg_lookup(pco_ref_get_imm(instr->src[0]));
 
-         if (!const_reg_def)
+         if (!const_reg_def) {
+            pco_ref shared;
+            if (get_imm_shared(shader,
+                               pco_ref_get_imm(instr->src[0]),
+                               &shared)) {
+               pco_builder b =
+                  pco_builder_create(func, pco_cursor_before_instr(instr));
+               pco_mov(&b, instr->dest[0], shared);
+               pco_instr_delete(instr);
+               progress = true;
+            }
+
             continue;
+         }
 
          pco_builder b =
             pco_builder_create(func, pco_cursor_before_instr(instr));

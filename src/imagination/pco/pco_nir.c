@@ -1019,6 +1019,14 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    NIR_PASS(_, nir, nir_opt_constant_folding);
 
+   if (!internal && !data->common.robust_buffer_access) {
+      /* Descriptors and offsets have to be constants. */
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_algebraic);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, pco_nir_push_ubos, &data->common);
+   }
+
    NIR_PASS(_,
             nir,
             nir_lower_io,
@@ -1208,6 +1216,21 @@ remat_load_const(nir_builder *b, nir_instr *instr, UNUSED void *cb_data)
 
    return true;
 }
+/** Don't fetch texture channels that aren't used. */
+static bool shrink_smp(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_smp_pco)
+      return false;
+
+   unsigned comps = util_last_bit(nir_def_components_read(&intr->def));
+   if (!comps || comps >= intr->def.num_components)
+      return false;
+
+   intr->num_components = comps;
+   intr->def.num_components = comps;
+   return true;
+}
+
 /**
  * \brief Runs post-processing passes on a NIR shader.
  *
@@ -1241,6 +1264,8 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    NIR_PASS(_, nir, nir_opt_uadd_carry, 32);
 
    pco_nir_opt(ctx, nir, data, false);
+
+   nir_shader_intrinsics_pass(nir, shrink_smp, nir_metadata_control_flow, NULL);
 
    NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
 

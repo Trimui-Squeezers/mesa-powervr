@@ -180,6 +180,9 @@ typedef struct _pco_binding_data {
 
    /** Whether the descriptor binding is an inline uniform block. */
    bool is_inline_ubo;
+
+   /** Whether the descriptor is known and valid when draws are recorded. */
+   bool can_push_ubo;
 } pco_binding_data;
 
 /** PCO descriptor set data. */
@@ -200,6 +203,35 @@ typedef struct _pco_push_const_data {
    unsigned used;
 } pco_push_const_data;
 
+/** Maximum number of uniform buffer ranges loaded into shareds. */
+#define PCO_MAX_UBO_PUSH_RANGES 8
+
+/** Maximum number of dwords of uniform buffer data loaded into shareds. */
+#define PCO_MAX_UBO_PUSH_DWORDS 64
+
+/** Constant uniform buffer range that is loaded into shareds. */
+typedef struct _pco_ubo_push_range {
+   unsigned desc_set;
+   unsigned binding;
+   unsigned offset; /** Offset into the uniform buffer, in dwords. */
+   unsigned count; /** Size of the range, in dwords. */
+   unsigned start; /** First register, relative to pco_ubo_push_data::range. */
+} pco_ubo_push_range;
+
+/** Uniform buffer data that is loaded into shareds once per draw. */
+typedef struct _pco_ubo_push_data {
+   pco_range range; /** Shareds range. */
+
+   unsigned range_count;
+   pco_ubo_push_range ranges[PCO_MAX_UBO_PUSH_RANGES];
+} pco_ubo_push_data;
+
+/** Maximum number of immediates loaded into shareds. */
+#define PCO_MAX_IMM_CONSTS 16
+
+/** Don't load immediates into shareds if there are more shareds than this. */
+#define PCO_MAX_IMM_CONST_SHAREDS 128
+
 /** PCO common data. */
 typedef struct _pco_common_data {
    /** System value mappings. */
@@ -210,6 +242,14 @@ typedef struct _pco_common_data {
 
    /** Push constant data. */
    pco_push_const_data push_consts;
+
+   /** Uniform buffer data loaded into shareds. */
+   pco_ubo_push_data ubo_push;
+
+   /** Immediates that are loaded into shareds once per draw. */
+   bool can_push_imms;
+   pco_range imm_consts;
+   uint32_t imm_data[PCO_MAX_IMM_CONSTS];
 
    pco_range point_sampler;
    pco_range ia_sampler;
