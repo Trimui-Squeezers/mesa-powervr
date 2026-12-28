@@ -33,6 +33,7 @@ pco_ctx *pco_ctx_create(const struct pvr_device_info *dev_info,
 void pco_ctx_setup_usclib(pco_ctx *ctx, const void *data, unsigned size);
 void pco_ctx_update_dev_info(pco_ctx *ctx,
                              const struct pvr_device_info *dev_info);
+void pco_ctx_set_link_coords(pco_ctx *ctx, bool link_coords);
 const struct spirv_to_nir_options *pco_spirv_options(void);
 const nir_shader_compiler_options *pco_nir_options(void);
 

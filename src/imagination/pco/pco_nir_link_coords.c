@@ -13,6 +13,10 @@
  * per-draw offset. Interpolation is free, so interpolate the coordinate of each
  * sample instead of calculating it for each pixel.
  *
+ * The results can differ in the last bit, because interpolating a sum rounds
+ * differently than adding to an interpolated value. Vulkan allows that unless
+ * the shader asks for exact results, and those are left alone.
+ *
  * Every varying costs vertex and parameter memory. That is only worth it for a
  * few big triangles, so this is limited to vertex shaders that write a constant
  * W: those draw screen aligned rectangles, not 3D meshes.
@@ -403,8 +407,7 @@ static bool get_coords(struct link_state *state,
  */
 bool pco_nir_link_coords(nir_shader *producer, nir_shader *consumer)
 {
-   if (!PCO_DEBUG(LINK_COORDS) ||
-       producer->info.stage != MESA_SHADER_VERTEX ||
+   if (producer->info.stage != MESA_SHADER_VERTEX ||
        consumer->info.stage != MESA_SHADER_FRAGMENT)
       return false;
 

@@ -1073,6 +1073,12 @@ static bool pvr_physical_device_get_properties(
    return true;
 }
 
+/** Options that change the compiled shaders. */
+static uint64_t pvr_get_compiler_flags(const struct pvr_instance *instance)
+{
+   return instance->drirc.performance.link_coords ? BITFIELD64_BIT(0) : 0;
+}
+
 static bool pvr_physical_device_setup_pipeline_cache(
    struct pvr_physical_device *const pdevice)
 {
@@ -1084,7 +1090,9 @@ static bool pvr_physical_device_setup_pipeline_cache(
    _mesa_blake3_format(device_id, pdevice->device_uuid);
    _mesa_blake3_format(driver_id, instance->driver_build_sha);
 
-   pdevice->vk.disk_cache = disk_cache_create(device_id, driver_id, 0U);
+   pdevice->vk.disk_cache = disk_cache_create(device_id,
+                                              driver_id,
+                                              pvr_get_compiler_flags(instance));
    return !!pdevice->vk.disk_cache;
 #else
    return true;
@@ -1111,6 +1119,7 @@ pvr_get_cache_uuid(const struct pvr_physical_device *const pdevice,
 {
    const struct pvr_instance *instance = pdevice->instance;
    static const char *cache_str = "cache";
+   const uint64_t compiler_flags = pvr_get_compiler_flags(instance);
    blake3_hasher blake3_ctx;
 
    _mesa_blake3_init(&blake3_ctx);
@@ -1121,6 +1130,7 @@ pvr_get_cache_uuid(const struct pvr_physical_device *const pdevice,
    _mesa_blake3_update(&blake3_ctx,
                      instance->driver_build_sha,
                      sizeof(instance->driver_build_sha));
+   _mesa_blake3_update(&blake3_ctx, &compiler_flags, sizeof(compiler_flags));
    _mesa_blake3_final(&blake3_ctx, uuid_out);
 }
 
@@ -1326,6 +1336,8 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
                          "Failed to initialize PCO compiler context");
       goto err_free_pipeline_cache;
    }
+   pco_ctx_set_link_coords(pdevice->pco_ctx,
+                           instance->drirc.performance.link_coords);
    pco_ctx_setup_usclib(pdevice->pco_ctx,
                         pco_usclib_0_nir,
                         sizeof(pco_usclib_0_nir));

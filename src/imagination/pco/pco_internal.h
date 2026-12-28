@@ -48,6 +48,9 @@ typedef struct _pco_ctx {
 
    /** USC library. */
    const nir_shader *usclib;
+
+   /** Whether to move texture coordinates to the vertex shader. */
+   bool link_coords;
 } pco_ctx;
 
 void pco_setup_spirv_options(
@@ -77,8 +80,7 @@ enum pco_debug {
    PCO_DEBUG_NO_SOP = BITFIELD64_BIT(13),
    PCO_DEBUG_NO_POST_RA = BITFIELD64_BIT(14),
    PCO_DEBUG_NO_IMM_PUSH = BITFIELD64_BIT(15),
-   PCO_DEBUG_LINK_COORDS = BITFIELD64_BIT(16),
-   PCO_DEBUG_NO_ITRSMP = BITFIELD64_BIT(17),
+   PCO_DEBUG_NO_ITRSMP = BITFIELD64_BIT(16),
 };
 
 extern uint64_t pco_debug;

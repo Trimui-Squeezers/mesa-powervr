@@ -23,6 +23,11 @@ def declare_options():
                                     valid_options=VALID_COMMON_VK_OPTIONS)
     drirc_gen.add_common_vk_wsi_options(debug_options, performance_options)
 
+    performance_options.append(drirc_gen.DrircBool(
+        "pvr_link_coords", True,
+        "Calculate texture coordinates per vertex where possible (faster, colors can differ by rounding)",
+        c_name="link_coords"))
+
     return [
         drirc_gen.DrircSection("Debugging", debug_options, c_name="debug"),
         drirc_gen.DrircSection("Performance", performance_options, c_name="performance"),

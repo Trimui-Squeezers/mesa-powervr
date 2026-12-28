@@ -778,7 +778,7 @@ void pco_link_nir(pco_ctx *ctx,
    if (nir_link_opt_varyings(producer, consumer))
       pco_nir_opt(ctx, consumer, consumer_data, true);
 
-   if (pco_nir_link_coords(producer, consumer)) {
+   if (ctx->link_coords && pco_nir_link_coords(producer, consumer)) {
       nir_validate_shader(producer, "after pco_nir_link_coords");
       nir_validate_shader(consumer, "after pco_nir_link_coords");
       pco_nir_opt(ctx, producer, producer_data, true);

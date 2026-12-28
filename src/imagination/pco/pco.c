@@ -84,6 +84,17 @@ void pco_ctx_update_dev_info(pco_ctx *ctx,
 }
 
 /**
+ * \brief Sets whether texture coordinates may be moved to the vertex shader.
+ *
+ * \param[in,out] ctx PCO compiler context.
+ * \param[in] link_coords Whether to move them, see pco_nir_link_coords().
+ */
+void pco_ctx_set_link_coords(pco_ctx *ctx, bool link_coords)
+{
+   ctx->link_coords = link_coords;
+}
+
+/**
  * \brief Allocates and sets up a PCO shader from a NIR shader.
  *
  * \param[in] ctx PCO compiler context.
