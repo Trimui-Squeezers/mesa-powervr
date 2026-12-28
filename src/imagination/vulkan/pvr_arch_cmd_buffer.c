@@ -10428,10 +10428,14 @@ static bool pvr_is_stencil_store_load_needed(
    return false;
 }
 
-VkResult
-pvr_cmd_buffer_insert_mid_frag_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
-                                             uint32_t src_stage_mask,
-                                             uint32_t dst_stage_mask)
+/* store_scratch: end the render by saving the tile buffer for the next one,
+ * instead of storing the attachments.
+ */
+static VkResult
+pvr_cmd_buffer_insert_mid_frag_event(struct pvr_cmd_buffer *cmd_buffer,
+                                     uint32_t src_stage_mask,
+                                     uint32_t dst_stage_mask,
+                                     bool store_scratch)
 {
    struct pvr_sub_cmd *prev_sub_cmd = cmd_buffer->state.current_sub_cmd;
    VkResult result;
@@ -10440,7 +10444,7 @@ pvr_cmd_buffer_insert_mid_frag_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
 
    cmd_buffer->state.current_sub_cmd->gfx.empty_cmd = false;
 
-   cmd_buffer->state.current_sub_cmd->gfx.barrier_store = true;
+   cmd_buffer->state.current_sub_cmd->gfx.barrier_store = store_scratch;
 
    result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
    if (result != VK_SUCCESS)
@@ -10483,6 +10487,17 @@ pvr_cmd_buffer_insert_mid_frag_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
    cmd_buffer->state.current_sub_cmd->is_suspend = prev_sub_cmd->is_suspend;
 
    return VK_SUCCESS;
+}
+
+VkResult
+pvr_cmd_buffer_insert_mid_frag_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
+                                             uint32_t src_stage_mask,
+                                             uint32_t dst_stage_mask)
+{
+   return pvr_cmd_buffer_insert_mid_frag_event(cmd_buffer,
+                                               src_stage_mask,
+                                               dst_stage_mask,
+                                               true);
 }
 
 /* This is just enough to handle vkCmdPipelineBarrier().
@@ -10629,7 +10644,27 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
                                        pDependencyInfo->imageMemoryBarrierCount,
                                        pDependencyInfo->pImageMemoryBarriers);
 
-   if (is_stencil_store_load_needed) {
+   /* Textures are read from memory, but what this render pass drew so far is
+    * still in the tile buffer. The first event saves it in the scratch buffer.
+    * The render after it loads that and stores the attachments as at the end
+    * of the pass, the one after that continues from the scratch buffer.
+    */
+   if (pDependencyInfo->dependencyFlags & VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT &&
+       state->current_sub_cmd &&
+       state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
+      result =
+         pvr_cmd_buffer_insert_mid_frag_barrier_event(cmd_buffer,
+                                                      PVR_PIPELINE_STAGE_FRAG_BIT,
+                                                      PVR_PIPELINE_STAGE_FRAG_BIT);
+      if (result == VK_SUCCESS) {
+         result = pvr_cmd_buffer_insert_mid_frag_event(cmd_buffer,
+                                                       PVR_PIPELINE_STAGE_FRAG_BIT,
+                                                       PVR_PIPELINE_STAGE_FRAG_BIT,
+                                                       false);
+      }
+      if (result != VK_SUCCESS)
+         mesa_loge("Failed to insert feedback loop barrier event.");
+   } else if (is_stencil_store_load_needed) {
       assert(render_pass);
       result = pvr_cmd_buffer_insert_mid_frag_barrier_event(cmd_buffer,
                                                             src_stage_mask,
