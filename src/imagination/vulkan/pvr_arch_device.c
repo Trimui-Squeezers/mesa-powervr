@@ -977,6 +977,8 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
       &device->pixel_event_data_size_in_dwords);
 
    device->global_cmd_buffer_submit_count = 0;
+   /* New render target data counts as unused for long. */
+   device->submit_count = ROGUE_NUM_RTDATAS;
    device->global_queue_present_count = 0;
 
    simple_mtx_init(&device->rs_mtx, mtx_plain);

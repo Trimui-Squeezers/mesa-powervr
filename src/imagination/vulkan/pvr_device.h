@@ -70,6 +70,8 @@ struct pvr_device {
 
    /* Running count of the number of job submissions across all queue. */
    uint32_t global_cmd_buffer_submit_count;
+   /* Number of queue submissions, for the age of render target data. */
+   uint32_t submit_count;
 
    /* Running count of the number of presentations across all queues. */
    uint32_t global_queue_present_count;

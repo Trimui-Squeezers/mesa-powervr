@@ -64,6 +64,14 @@ void pvr_render_target_dataset_destroy(struct pvr_rt_dataset *rt_dataset)
 {
    struct pvr_device *device = rt_dataset->device;
 
+   while (rt_dataset->next && rt_dataset->next != rt_dataset) {
+      struct pvr_rt_dataset *const other = rt_dataset->next;
+
+      rt_dataset->next = other->next;
+      other->next = NULL;
+      pvr_render_target_dataset_destroy(other);
+   }
+
    device->ws->ops->render_target_dataset_destroy(rt_dataset->ws_rt_dataset);
 
    pvr_rt_datas_fini(rt_dataset);

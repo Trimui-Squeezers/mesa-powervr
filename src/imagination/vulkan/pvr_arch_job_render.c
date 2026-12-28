@@ -1473,6 +1473,59 @@ static void pvr_render_job_ws_submit_info_init(
       &submit_info->fragment_pr);
 }
 
+/* Upper limit of data sets per render target, each has ROGUE_NUM_RTDATAS. */
+#define PVR_RT_DATASETS_MAX 4U
+
+/* The geometry of a render has to wait for the fragment job of the render that
+ * used the same render target data before. When a render target is used many
+ * times in a row (chains of small passes), nearly every render would do that,
+ * and all the geometry after it as well. Such render targets get more data sets.
+ */
+static struct pvr_rt_dataset *
+pvr_rt_dataset_select(struct pvr_device *device, struct pvr_rt_dataset *current)
+{
+   const uint32_t now = p_atomic_read(&device->submit_count);
+   struct pvr_rt_dataset *oldest = current;
+   struct pvr_rt_dataset *rt_dataset;
+   uint32_t oldest_age = 0;
+   uint32_t count = 0;
+
+   rt_dataset = current;
+   do {
+      const uint32_t age =
+         now - rt_dataset->rt_datas[rt_dataset->rt_data_idx].last_submit;
+
+      if (age > oldest_age) {
+         oldest = rt_dataset;
+         oldest_age = age;
+      }
+
+      count++;
+      rt_dataset = rt_dataset->next;
+   } while (rt_dataset && rt_dataset != current);
+
+   if (oldest_age >= ROGUE_NUM_RTDATAS)
+      return oldest;
+
+   if (count < PVR_RT_DATASETS_MAX &&
+       pvr_arch_render_target_dataset_create(device,
+                                             current->width,
+                                             current->height,
+                                             current->samples,
+                                             current->layers,
+                                             &rt_dataset) == VK_SUCCESS) {
+      rt_dataset->next = current->next ? current->next : current;
+      current->next = rt_dataset;
+      return rt_dataset;
+   }
+
+   /* All of them may be in use. Take turns if they're from this submission. */
+   if (oldest_age || !current->next)
+      return oldest;
+
+   return current->next;
+}
+
 VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
                                     struct pvr_render_job *job,
                                     struct vk_sync *wait_geom,
@@ -1480,11 +1533,19 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
                                     struct vk_sync *signal_sync_geom,
                                     struct vk_sync *signal_sync_frag)
 {
-   struct pvr_rt_dataset *rt_dataset =
-      job->view_state.rt_datasets[job->view_state.view_index];
+   struct pvr_rt_dataset **const rt_dataset_slot =
+      &job->view_state.rt_datasets[job->view_state.view_index];
    struct pvr_winsys_render_submit_info submit_info;
    struct pvr_device *device = ctx->device;
+   struct pvr_rt_dataset *rt_dataset;
    VkResult result;
+
+   /* Geometry jobs of the same render have to stay on the same data. */
+   if (*rt_dataset_slot != device->dummy_rt.rt_dataset &&
+       !(*rt_dataset_slot)->need_frag)
+      *rt_dataset_slot = pvr_rt_dataset_select(device, *rt_dataset_slot);
+
+   rt_dataset = *rt_dataset_slot;
 
    pvr_render_job_ws_submit_info_init(ctx,
                                       job,
@@ -1515,6 +1576,9 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
                                            signal_sync_frag);
    if (result != VK_SUCCESS)
       return result;
+
+   rt_dataset->rt_datas[rt_dataset->rt_data_idx].last_submit =
+      p_atomic_read(&device->submit_count);
 
    if (job->run_frag) {
       /* Move to the next render target data now that a fragment job has been

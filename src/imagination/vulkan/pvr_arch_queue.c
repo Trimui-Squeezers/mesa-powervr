@@ -1117,6 +1117,8 @@ static VkResult pvr_collect_prev_submits(struct pvr_queue *queue)
    bool has_job = false;
    VkResult result;
 
+   p_atomic_inc(&device->submit_count);
+
    for (uint32_t i = 0; i < PVR_JOB_TYPE_MAX; i++) {
       if (queue->next_job_wait_sync[i]) {
          waits[wait_count++] = (struct vk_sync_wait){

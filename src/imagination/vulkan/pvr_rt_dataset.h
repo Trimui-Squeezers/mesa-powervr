@@ -54,10 +54,18 @@ struct pvr_rt_dataset {
 
    uint8_t rt_data_idx;
 
+   /* Further data sets of the same render target, a ring. NULL when there's only
+    * this one, see pvr_rt_dataset_select().
+    */
+   struct pvr_rt_dataset *next;
+
    struct {
       pvr_dev_addr_t mta_dev_addr;
       pvr_dev_addr_t mlist_dev_addr;
       pvr_dev_addr_t rgn_headers_dev_addr;
+
+      /* Value of pvr_device::submit_count when it was last used. */
+      uint32_t last_submit;
    } rt_datas[ROGUE_NUM_RTDATAS];
 };
 
