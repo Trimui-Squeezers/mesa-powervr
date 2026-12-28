@@ -1165,6 +1165,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                nir);
    }
 
+   /* Equal components of different vectors aren't recognised as equal. */
+   NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
    pco_nir_opt(ctx, nir, data, true);
 
    if (pco_should_print_nir(nir)) {
