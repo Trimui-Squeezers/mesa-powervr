@@ -10525,6 +10525,56 @@ pvr_cmd_buffer_insert_mid_frag_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
                                                true);
 }
 
+/* Destination stages of an image barrier, without the stages before the
+ * rasterizer if those can't use the image in its new layout. Barriers often name
+ * all commands. Waiting there keeps all later geometry from overlapping with the
+ * fragment work before, for example after the transition for presentation at the
+ * end of each frame.
+ *
+ * The execution dependency alone only matters to stages that write what earlier
+ * commands read. So it's kept if stages before the rasterizer may write.
+ */
+static VkPipelineStageFlags2
+pvr_image_barrier_dst_stages(const struct pvr_device *device,
+                             const VkImageMemoryBarrier2 *barrier)
+{
+   const VkPipelineStageFlags2 fragment_and_later =
+      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+   VkPipelineStageFlags2 stages = barrier->dstStageMask;
+
+   if (device->vk.enabled_features.vertexPipelineStoresAndAtomics ||
+       device->vk.enabled_features.transformFeedback)
+      return stages;
+
+   switch (barrier->newLayout) {
+   case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+   case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+   case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:
+      break;
+
+   default:
+      return stages;
+   }
+
+   if (stages & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) {
+      stages &= ~VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+      stages |= fragment_and_later | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+   }
+
+   if (stages & VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT) {
+      stages &= ~VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+      stages |= fragment_and_later;
+   }
+
+   return stages;
+}
+
 /* This is just enough to handle vkCmdPipelineBarrier().
  * TODO: Complete?
  */
@@ -10561,8 +10611,9 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
    for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; i++) {
       vk_src_stage_mask |=
          pDependencyInfo->pImageMemoryBarriers[i].srcStageMask;
-      vk_dst_stage_mask |=
-         pDependencyInfo->pImageMemoryBarriers[i].dstStageMask;
+      vk_dst_stage_mask |= pvr_image_barrier_dst_stages(
+         cmd_buffer->device,
+         &pDependencyInfo->pImageMemoryBarriers[i]);
    }
 
    /* Dependencies inside of a render pass are between fragments only, those can't
