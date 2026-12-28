@@ -457,6 +457,597 @@ static void spill(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
    pco_index(func->parent_shader, false);
 }
 
+/** A variable to be placed in consecutive temps by the interval packer. */
+struct pack_node {
+   unsigned var;
+   unsigned chans;
+   unsigned start; /** Of its first live component. */
+   struct live_range *comps;
+};
+
+/** A live range placed in a temp. */
+struct pack_range {
+   struct live_range range;
+   unsigned node;
+};
+
+/** A component of a variable that an instruction accesses. */
+struct pack_ref {
+   unsigned var;
+   unsigned offset;
+};
+
+/** The temps of an instruction and what it costs if their banks collide. */
+struct pack_instr {
+   struct pack_ref src[8];
+   struct pack_ref dest[4];
+   uint8_t num_srcs;
+   uint8_t num_dests;
+   uint8_t src_cost;
+   uint8_t dest_cost;
+};
+
+struct pack_ctx {
+   unsigned num_nodes;
+   struct pack_node *nodes;
+   unsigned num_temps;
+   unsigned *order; /** Indices of nodes in the order they're placed. */
+   unsigned *regs; /** Per variable, ~0 if not placed. */
+   struct util_dynarray *temps; /** Live ranges placed in each temp. */
+   unsigned num_instrs;
+   struct pack_instr *instrs;
+};
+
+#define PCO_RA_PACK_MAX_NODES 512
+#define PCO_RA_PACK_TRIES 256
+#define PCO_RA_PACK_MOVES 4096
+
+static inline bool ranges_overlap(struct live_range a, struct live_range b)
+{
+   return a.start < b.end && b.start < a.end;
+}
+
+static bool
+pack_fits(struct pack_ctx *pack, struct pack_node *node, unsigned reg)
+{
+   for (unsigned c = 0; c < node->chans; ++c) {
+      if (node->comps[c].start == ~0U)
+         continue;
+
+      util_dynarray_foreach (&pack->temps[reg + c], struct pack_range, range) {
+         if (ranges_overlap(node->comps[c], range->range))
+            return false;
+      }
+   }
+
+   return true;
+}
+
+/** Number of instructions the temps would have been unused before a node. */
+static unsigned
+pack_gap(struct pack_ctx *pack, struct pack_node *node, unsigned reg)
+{
+   unsigned gap = 0;
+
+   for (unsigned c = 0; c < node->chans; ++c) {
+      if (node->comps[c].start == ~0U)
+         continue;
+
+      unsigned last = 0;
+      util_dynarray_foreach (&pack->temps[reg + c], struct pack_range, range) {
+         if (range->range.end <= node->comps[c].start)
+            last = MAX2(last, range->range.end);
+      }
+
+      gap += node->comps[c].start - last;
+   }
+
+   return gap;
+}
+
+static void pack_place(struct pack_ctx *pack, unsigned n, unsigned reg)
+{
+   struct pack_node *node = &pack->nodes[n];
+
+   pack->regs[node->var] = reg;
+   for (unsigned c = 0; c < node->chans; ++c) {
+      if (node->comps[c].start == ~0U)
+         continue;
+
+      struct pack_range range = { .range = node->comps[c], .node = n };
+      util_dynarray_append(&pack->temps[reg + c], range);
+   }
+}
+
+static void pack_remove(struct pack_ctx *pack, unsigned n)
+{
+   struct pack_node *node = &pack->nodes[n];
+   unsigned reg = pack->regs[node->var];
+
+   for (unsigned c = 0; c < node->chans; ++c) {
+      util_dynarray_foreach (&pack->temps[reg + c], struct pack_range, range) {
+         if (range->node == n) {
+            *range = util_dynarray_pop(&pack->temps[reg + c], struct pack_range);
+            break;
+         }
+      }
+   }
+}
+
+static bool pack_try(struct pack_ctx *pack, unsigned attempt, uint32_t *seed)
+{
+   for (unsigned t = 0; t < pack->num_temps; ++t)
+      util_dynarray_clear(&pack->temps[t]);
+
+   for (unsigned n = 0; n < pack->num_nodes; ++n) {
+      struct pack_node *node = &pack->nodes[pack->order[n]];
+      unsigned best_reg = ~0U;
+      unsigned best_cost = ~0U;
+
+      for (unsigned reg = 0; reg + node->chans <= pack->num_temps; ++reg) {
+         if (!pack_fits(pack, node, reg))
+            continue;
+
+         unsigned cost;
+         if (attempt % 4 == 0) {
+            cost = pack_gap(pack, node, reg);
+         } else if (attempt % 4 == 1) {
+            /* Vectors from the bottom, scalars from the top. */
+            cost = node->chans > 1 ? reg : pack->num_temps - reg;
+         } else {
+            *seed = *seed * 1664525u + 1013904223u;
+            cost = attempt % 4 == 2 ? *seed >> 16
+                                    : pack_gap(pack, node, reg) * 4 +
+                                         (*seed >> 29);
+         }
+
+         if (cost < best_cost) {
+            best_cost = cost;
+            best_reg = reg;
+         }
+      }
+
+      if (best_reg == ~0U) {
+         /* Place the one that didn't fit earlier the next time. */
+         unsigned to = n / 2;
+         unsigned failed = pack->order[n];
+         memmove(&pack->order[to + 1],
+                 &pack->order[to],
+                 (n - to) * sizeof(*pack->order));
+         pack->order[to] = failed;
+         return false;
+      }
+
+      pack_place(pack, pack->order[n], best_reg);
+   }
+
+   return true;
+}
+
+/**
+ * Temps are in 4 banks, in the order 0 1 2 3 3 2 1 0. Reading two temps of the
+ * same bank, or writing two, takes another cycle.
+ */
+static inline unsigned temp_bank(unsigned temp)
+{
+   temp %= 8;
+   return temp < 4 ? temp : 7 - temp;
+}
+
+static bool pack_refs_collide(struct pack_ctx *pack,
+                              const struct pack_ref *refs,
+                              unsigned num_refs)
+{
+   unsigned used = 0;
+   unsigned temps[ARRAY_SIZE(((struct pack_instr *)0)->src)];
+
+   for (unsigned u = 0; u < num_refs; ++u) {
+      temps[u] = pack->regs[refs[u].var] + refs[u].offset;
+
+      bool same = false;
+      for (unsigned v = 0; v < u; ++v)
+         same |= temps[v] == temps[u];
+      if (same)
+         continue;
+
+      unsigned bit = 1U << temp_bank(temps[u]);
+      if (used & bit)
+         return true;
+      used |= bit;
+   }
+
+   return false;
+}
+
+static unsigned pack_cost(struct pack_ctx *pack)
+{
+   unsigned cost = 0;
+
+   for (unsigned i = 0; i < pack->num_instrs; ++i) {
+      struct pack_instr *instr = &pack->instrs[i];
+
+      if (instr->src_cost &&
+          pack_refs_collide(pack, instr->src, instr->num_srcs))
+         cost += instr->src_cost;
+      if (instr->dest_cost &&
+          pack_refs_collide(pack, instr->dest, instr->num_dests))
+         cost += instr->dest_cost;
+   }
+
+   return cost;
+}
+
+/** Moves variables around so that fewer accesses collide. */
+static void pack_improve(struct pack_ctx *pack, uint32_t *seed)
+{
+   unsigned cost = pack_cost(pack);
+   unsigned best_cost = cost;
+   unsigned *best = rzalloc_array_size(NULL, sizeof(*best), pack->num_nodes);
+
+   for (unsigned n = 0; n < pack->num_nodes; ++n)
+      best[n] = pack->regs[pack->nodes[n].var];
+
+   unsigned moves =
+      MIN2(PCO_RA_PACK_MOVES, 400000 / MAX2(pack->num_instrs, 1));
+   for (unsigned m = 0; m < moves && best_cost; ++m) {
+      *seed = *seed * 1664525u + 1013904223u;
+      unsigned a = (*seed >> 8) % pack->num_nodes;
+      *seed = *seed * 1664525u + 1013904223u;
+      struct pack_node *node_a = &pack->nodes[a];
+      if (node_a->chans > pack->num_temps)
+         continue;
+      unsigned old_a = pack->regs[node_a->var];
+      unsigned b = ~0U;
+      unsigned old_b = 0, new_a, new_b = 0;
+
+      if (*seed >> 31) {
+         new_a = (*seed >> 8) % (pack->num_temps - node_a->chans + 1);
+      } else {
+         /* Exchange two. */
+         b = (*seed >> 8) % pack->num_nodes;
+         if (b == a)
+            continue;
+         old_b = pack->regs[pack->nodes[b].var];
+         new_a = old_b;
+         new_b = old_a;
+         if (new_a + node_a->chans > pack->num_temps ||
+             new_b + pack->nodes[b].chans > pack->num_temps)
+            continue;
+      }
+
+      if (new_a == old_a)
+         continue;
+
+      pack_remove(pack, a);
+      if (b != ~0U)
+         pack_remove(pack, b);
+
+      bool fits = pack_fits(pack, node_a, new_a);
+      if (fits) {
+         pack_place(pack, a, new_a);
+         if (b != ~0U) {
+            fits = pack_fits(pack, &pack->nodes[b], new_b);
+            if (fits)
+               pack_place(pack, b, new_b);
+            else
+               pack_remove(pack, a);
+         }
+      }
+
+      if (fits) {
+         unsigned new_cost = pack_cost(pack);
+         /* Accept slightly worse ones now and then in the first half. */
+         bool explore = m < moves / 2 && ((*seed >> 3) & 15) == 0;
+         if (new_cost <= cost || (explore && new_cost <= cost + 4)) {
+            cost = new_cost;
+            if (cost < best_cost) {
+               best_cost = cost;
+               for (unsigned n = 0; n < pack->num_nodes; ++n)
+                  best[n] = pack->regs[pack->nodes[n].var];
+            }
+            continue;
+         }
+
+         pack_remove(pack, a);
+         if (b != ~0U)
+            pack_remove(pack, b);
+      }
+
+      pack_place(pack, a, old_a);
+      if (b != ~0U)
+         pack_place(pack, b, old_b);
+   }
+
+   for (unsigned n = 0; n < pack->num_nodes; ++n)
+      pack->regs[pack->nodes[n].var] = best[n];
+
+   ralloc_free(best);
+}
+
+static int cmp_pack_nodes(const void *_a, const void *_b)
+{
+   const struct pack_node *a = _a;
+   const struct pack_node *b = _b;
+
+   if (a->start != b->start)
+      return a->start < b->start ? -1 : 1;
+   if (a->chans != b->chans)
+      return a->chans > b->chans ? -1 : 1;
+   return a->var < b->var ? -1 : a->var > b->var;
+}
+
+static inline void
+resolve_ref(pco_ref *ref, unsigned *offset, struct hash_table_u64 *overrides)
+{
+   struct vec_override *override =
+      _mesa_hash_table_u64_search(overrides, ref->val);
+
+   *offset = override ? override->offset : 0;
+   if (override)
+      *ref = override->ref;
+}
+
+/**
+ * Collects the accesses that should not collide: the extra cycle only matters
+ * when an instruction waits for a result of one of the previous few.
+ */
+static void pack_collect_instrs(struct pack_ctx *pack,
+                                pco_func *func,
+                                struct hash_table_u64 *overrides,
+                                unsigned num_vars,
+                                void *mem_ctx)
+{
+   static const uint8_t dist_cost[] = { 0, 8, 4, 3, 2 };
+   unsigned num_ssas = func->next_ssa;
+   unsigned *written = rzalloc_array_size(mem_ctx, sizeof(*written), num_vars);
+   unsigned count = 0;
+
+   pco_foreach_instr_in_func (instr, func) {
+      ++count;
+   }
+   pack->instrs = rzalloc_array_size(mem_ctx, sizeof(*pack->instrs), count);
+
+   pco_foreach_instr_in_func (instr, func) {
+      if (instr->op == PCO_OP_VEC || instr->op == PCO_OP_COMP ||
+          instr->op == PCO_OP_WDF)
+         continue;
+
+      unsigned pos = pack->num_instrs++;
+      struct pack_instr *info = &pack->instrs[pos];
+      bool async = false;
+
+      pco_foreach_instr_src (psrc, instr) {
+         async |= pco_ref_is_drc(*psrc);
+      }
+
+      pco_foreach_instr_src (psrc, instr) {
+         pco_ref ref = *psrc;
+         unsigned offset = 0;
+         if (pco_ref_is_ssa(ref)) {
+            unsigned def = written[ref.val];
+            if (def && pos + 1 - def < ARRAY_SIZE(dist_cost)) {
+               uint8_t cost = dist_cost[pos + 1 - def];
+               struct pack_instr *writer = &pack->instrs[def - 1];
+               writer->dest_cost = MAX2(writer->dest_cost, cost);
+               info->src_cost = MAX2(info->src_cost, cost);
+            }
+            resolve_ref(&ref, &offset, overrides);
+         } else if (pco_ref_is_vreg(ref)) {
+            ref.val += num_ssas;
+         } else {
+            continue;
+         }
+
+         if (pco_ref_is_scalar(*psrc) &&
+             info->num_srcs < ARRAY_SIZE(info->src)) {
+            info->src[info->num_srcs++] =
+               (struct pack_ref){ .var = ref.val, .offset = offset };
+         }
+      }
+
+      if (async) {
+         info->num_srcs = 0;
+         continue;
+      }
+
+      pco_foreach_instr_dest_ssa (pdest, instr) {
+         pco_ref ref = *pdest;
+         unsigned offset = 0;
+         written[ref.val] = pos + 1;
+         resolve_ref(&ref, &offset, overrides);
+         if (pco_ref_is_scalar(*pdest) &&
+             info->num_dests < ARRAY_SIZE(info->dest)) {
+            info->dest[info->num_dests++] =
+               (struct pack_ref){ .var = ref.val, .offset = offset };
+         }
+      }
+   }
+}
+
+/**
+ * \brief Allocates temps by packing the live ranges of vector components.
+ *
+ * Graph coloring keeps all temps of a vector reserved until the last use of any
+ * of its components. This tracks each component on its own, so that others can
+ * use the temps of those that are dead already.
+ *
+ * \param[in,out] func PCO function.
+ * \param[in] overrides Variables that are part of others.
+ * \param[in] num_temps Number of temps available.
+ * \param[in] mem_ctx Memory context for the result.
+ * \return The first temp of each variable (vregs after SSA variables), or NULL.
+ */
+static unsigned *pack_temps(pco_func *func,
+                            struct hash_table_u64 *overrides,
+                            unsigned num_temps,
+                            void *mem_ctx)
+{
+   unsigned num_ssas = func->next_ssa;
+   unsigned num_vars = num_ssas + func->next_vreg;
+   void *tmp_ctx = ralloc_context(NULL);
+   unsigned *regs = NULL;
+
+   struct live_range **ranges =
+      rzalloc_array_size(tmp_ctx, sizeof(*ranges), num_vars);
+   unsigned *chans = rzalloc_array_size(tmp_ctx, sizeof(*chans), num_vars);
+   unsigned num_nodes = 0;
+
+   /* Size of each variable. */
+   pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_dest (pdest, instr) {
+         pco_ref ref = *pdest;
+         unsigned offset = 0;
+         if (pco_ref_is_ssa(ref))
+            resolve_ref(&ref, &offset, overrides);
+         else if (pco_ref_is_vreg(ref))
+            ref.val += num_ssas;
+         else
+            continue;
+
+         unsigned num = MAX2(chans[ref.val], pco_ref_get_chans(ref));
+         if (!ranges[ref.val])
+            ++num_nodes;
+         else if (num == chans[ref.val])
+            continue;
+
+         chans[ref.val] = num;
+         ranges[ref.val] =
+            ralloc_array_size(tmp_ctx, sizeof(**ranges), num);
+         for (unsigned c = 0; c < num; ++c)
+            ranges[ref.val][c] = (struct live_range){ .start = ~0U, .end = 0 };
+      }
+   }
+
+   if (!num_nodes || num_nodes > PCO_RA_PACK_MAX_NODES)
+      goto out;
+
+   pco_foreach_instr_in_func (instr, func) {
+      /* Results of asynchronous instructions arrive until the next wait. */
+      unsigned dest_end = instr->index + 1;
+      pco_foreach_instr_src (psrc, instr) {
+         if (!pco_ref_is_drc(*psrc) || instr->op == PCO_OP_WDF)
+            continue;
+
+         pco_foreach_instr_in_func_from (wait, instr) {
+            if (wait->op == PCO_OP_WDF) {
+               dest_end = wait->index + 1;
+               break;
+            }
+         }
+         break;
+      }
+
+      if (instr->op != PCO_OP_COMP) {
+         pco_foreach_instr_dest (pdest, instr) {
+            pco_ref ref = *pdest;
+            unsigned offset = 0;
+            if (pco_ref_is_ssa(ref))
+               resolve_ref(&ref, &offset, overrides);
+            else if (pco_ref_is_vreg(ref))
+               ref.val += num_ssas;
+            else
+               continue;
+
+            for (unsigned c = 0; c < pco_ref_get_chans(*pdest); ++c) {
+               if (offset + c >= chans[ref.val])
+                  goto out;
+
+               struct live_range *range = &ranges[ref.val][offset + c];
+               range->start = MIN2(range->start, instr->index);
+               range->end = MAX2(range->end, dest_end);
+            }
+         }
+
+         /* Repeated instructions and copies into vectors write a part of their
+          * destination before the last source is read.
+          */
+         bool early_write =
+            instr->op == PCO_OP_VEC ||
+            (pco_instr_has_rpt(instr) && pco_instr_get_rpt(instr) > 1);
+
+         pco_foreach_instr_src (psrc, instr) {
+            pco_ref ref = *psrc;
+            unsigned offset = 0;
+            if (pco_ref_is_ssa(ref))
+               resolve_ref(&ref, &offset, overrides);
+            else if (pco_ref_is_vreg(ref))
+               ref.val += num_ssas;
+            else
+               continue;
+
+            for (unsigned c = 0; c < pco_ref_get_chans(*psrc); ++c) {
+               if (offset + c >= chans[ref.val])
+                  goto out;
+
+               struct live_range *range = &ranges[ref.val][offset + c];
+               range->end = MAX2(range->end, instr->index + early_write);
+            }
+         }
+      }
+   }
+
+   /* Same as for whole variables: keep them for all iterations of a loop. */
+   pco_foreach_loop_in_func (loop, func) {
+      pco_block *prologue_block =
+         pco_cf_node_as_block(pco_cf_node_head(&loop->prologue));
+      pco_block *epilogue_block =
+         pco_cf_node_as_block(pco_cf_node_tail(&loop->epilogue));
+      unsigned loop_start = pco_first_instr(prologue_block)->index;
+      unsigned loop_end = pco_last_instr(epilogue_block)->index;
+
+      for (unsigned var = 0; var < num_vars; ++var) {
+         for (unsigned c = 0; c < chans[var]; ++c) {
+            struct live_range *range = &ranges[var][c];
+            if (range->start < loop_start && range->end > loop_start &&
+                range->end < loop_end)
+               range->end = loop_end;
+         }
+      }
+   }
+
+   struct pack_ctx pack = {
+      .num_temps = num_temps,
+      .nodes = rzalloc_array_size(tmp_ctx, sizeof(*pack.nodes), num_nodes),
+      .order = rzalloc_array_size(tmp_ctx, sizeof(*pack.order), num_nodes),
+      .regs = rzalloc_array_size(mem_ctx, sizeof(*pack.regs), num_vars),
+      .temps = rzalloc_array_size(tmp_ctx, sizeof(*pack.temps), num_temps),
+   };
+
+   for (unsigned t = 0; t < num_temps; ++t)
+      util_dynarray_init(&pack.temps[t], tmp_ctx);
+
+   for (unsigned var = 0; var < num_vars; ++var) {
+      if (!chans[var])
+         continue;
+
+      struct pack_node *node = &pack.nodes[pack.num_nodes++];
+      node->var = var;
+      node->chans = chans[var];
+      node->comps = ranges[var];
+      node->start = ~0U;
+      for (unsigned c = 0; c < node->chans; ++c)
+         node->start = MIN2(node->start, node->comps[c].start);
+   }
+
+   qsort(pack.nodes, pack.num_nodes, sizeof(*pack.nodes), cmp_pack_nodes);
+   for (unsigned n = 0; n < pack.num_nodes; ++n)
+      pack.order[n] = n;
+
+   uint32_t seed = 1;
+   for (unsigned attempt = 0; attempt < PCO_RA_PACK_TRIES; ++attempt) {
+      if (pack_try(&pack, attempt, &seed)) {
+         pack_collect_instrs(&pack, func, overrides, num_vars, tmp_ctx);
+         pack_improve(&pack, &seed);
+         regs = pack.regs;
+         break;
+      }
+   }
+
+out:
+   ralloc_free(tmp_ctx);
+   return regs;
+}
+
 /**
  * \brief Performs register allocation on a function.
  *
@@ -819,7 +1410,18 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       }
    }
 
-   bool allocated = ra_allocate(ra_graph);
+   bool allocated = false;
+   unsigned *packed = NULL;
+   if (ctx->state == PCO_RA_CTX_STATE_OPTIMAL &&
+       !ctx->allocable_vtxins && !ctx->temp_alloc_offset) {
+      packed = pack_temps(func, overrides, ctx->allocable_temps, ra_regs);
+      allocated = packed != NULL;
+   }
+
+   if (!allocated)
+      allocated = ra_allocate(ra_graph);
+
+#define NODE_REG(var) (packed ? packed[var] : ra_get_node_reg(ra_graph, var))
    bool force_spill = PCO_DEBUG(RA_FORCE_SPILL);
    if (ctx->state == PCO_RA_CTX_STATE_OPTIMAL && !allocated && !force_spill) {
       ralloc_free(ra_regs);
@@ -912,8 +1514,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          unsigned offset = override ? override->offset : 0;
 
          unsigned temp_dest_base =
-            override ? ra_get_node_reg(ra_graph, override->ref.val)
-                     : ra_get_node_reg(ra_graph, instr->dest[0].val);
+            override ? NODE_REG(override->ref.val)
+                     : NODE_REG(instr->dest[0].val);
 
          struct util_dynarray copies = UTIL_DYNARRAY_INIT;
 
@@ -929,18 +1531,18 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 
                unsigned temp_src_base = ~0U;
                if (pco_ref_is_ssa(*psrc)) {
-                  temp_src_base = ra_get_node_reg(ra_graph, psrc->val);
+                  temp_src_base = NODE_REG(psrc->val);
 
                   struct vec_override *src_override =
                      _mesa_hash_table_u64_search(overrides, psrc->val);
                   if (src_override) {
                      temp_src_base =
-                        ra_get_node_reg(ra_graph, src_override->ref.val);
+                        NODE_REG(src_override->ref.val);
                      temp_src_base += src_override->offset;
                   }
                } else if (pco_ref_is_vreg(*psrc)) {
                   temp_src_base =
-                     ra_get_node_reg(ra_graph, psrc->val + num_ssas);
+                     NODE_REG(psrc->val + num_ssas);
                }
 
                for (unsigned u = 0; u < chans; ++u) {
@@ -1031,10 +1633,10 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          struct vec_override *override =
             _mesa_hash_table_u64_search(overrides, pdest->val);
 
-         unsigned val = ra_get_node_reg(ra_graph, pdest->val);
+         unsigned val = NODE_REG(pdest->val);
          unsigned dest_temps = val + pco_ref_get_chans(*pdest);
          if (override) {
-            val = ra_get_node_reg(ra_graph, override->ref.val);
+            val = NODE_REG(override->ref.val);
             dest_temps = val + pco_ref_get_chans(override->ref);
             val += override->offset;
          }
@@ -1059,8 +1661,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 
          unsigned val =
             override
-               ? ra_get_node_reg(ra_graph, override->ref.val) + override->offset
-               : ra_get_node_reg(ra_graph, psrc->val);
+               ? NODE_REG(override->ref.val) + override->offset
+               : NODE_REG(psrc->val);
 
          psrc->type = PCO_REF_TYPE_REG;
          psrc->reg_class = PCO_REG_CLASS_TEMP;
@@ -1074,7 +1676,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       }
 
       pco_foreach_instr_dest_vreg (pdest, instr) {
-         unsigned val = ra_get_node_reg(ra_graph, pdest->val + num_ssas);
+         unsigned val = NODE_REG(pdest->val + num_ssas);
          unsigned dest_temps = val + 1;
 
          pdest->type = PCO_REF_TYPE_REG;
@@ -1092,7 +1694,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       }
 
       pco_foreach_instr_src_vreg (psrc, instr) {
-         unsigned val = ra_get_node_reg(ra_graph, psrc->val + num_ssas);
+         unsigned val = NODE_REG(psrc->val + num_ssas);
 
          psrc->type = PCO_REF_TYPE_REG;
          psrc->reg_class = PCO_REG_CLASS_TEMP;
@@ -1129,12 +1731,34 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          num_vregs);
    }
 
+#undef NODE_REG
+
    ctx->state = PCO_RA_CTX_STATE_DONE;
    return true;
 }
 
-/* Measured on GE8300: a shader gets slower with the 9th and 17th temp. */
+/* Measured on GE8300: shaders that sample textures get slower with the 9th,
+ * 17th and 25th temp. Others run at the same speed with 16 to 48.
+ */
 #define PCO_RA_TEMP_BLOCK_SIZE 8U
+#define PCO_RA_TEMPS_NO_WAITS 32U
+
+/** Whether instances have to wait for textures or memory. */
+static bool pco_ra_has_waits(pco_func *func)
+{
+   pco_foreach_instr_in_func (instr, func) {
+      if (instr->op == PCO_OP_WDF || instr->op == PCO_OP_DITRP ||
+          instr->op == PCO_OP_DITR)
+         continue;
+
+      pco_foreach_instr_src (psrc, instr) {
+         if (pco_ref_is_drc(*psrc))
+            return true;
+      }
+   }
+
+   return false;
+}
 
 /** Returns the size of the widest value, which has to fit in the temps. */
 static unsigned pco_ra_max_chans(pco_func *func)
@@ -1220,7 +1844,11 @@ bool pco_ra(pco_shader *shader)
        * instances in flight, so try with as few blocks as possible.
        */
       if (ctx.state == PCO_RA_CTX_STATE_OPTIMAL && !PCO_DEBUG(RA_FORCE_SPILL)) {
-         for (unsigned temps = MAX2(pco_ra_max_chans(func), 1);
+         unsigned min_temps = pco_ra_max_chans(func);
+         if (shader->stage == MESA_SHADER_FRAGMENT && !pco_ra_has_waits(func))
+            min_temps = MAX2(min_temps, PCO_RA_TEMPS_NO_WAITS);
+
+         for (unsigned temps = MAX2(min_temps, 1);
               temps < opt_temps && ctx.state == PCO_RA_CTX_STATE_OPTIMAL;
               ++temps) {
             temps = ALIGN_POT(temps, PCO_RA_TEMP_BLOCK_SIZE);
