@@ -885,6 +885,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
                             device->heaps.vis_test_heap,
                             device,
                             PVR_SUBALLOCATOR_VIS_TEST_SIZE);
+   pvr_csb_bo_cache_init(device);
 
    if (p_atomic_inc_return(&instance->active_device_count) >
        PVR_SECONDARY_DEVICE_THRESHOLD) {
@@ -1033,6 +1034,7 @@ err_pvr_finish_null_pages:
 err_dec_device_count:
    p_atomic_dec(&device->instance->active_device_count);
 
+   pvr_csb_bo_cache_fini(device);
    pvr_bo_suballocator_fini(&device->suballoc_vis_test);
    pvr_bo_suballocator_fini(&device->suballoc_usc);
    pvr_bo_suballocator_fini(&device->suballoc_transfer);
@@ -1097,6 +1099,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_bo_suballoc_free(device->nop_program.usc);
    pvr_free_list_destroy(device->global_free_list);
    pvr_finish_null_pages(device);
+   pvr_csb_bo_cache_fini(device);
    pvr_bo_suballocator_fini(&device->suballoc_vis_test);
    pvr_bo_suballocator_fini(&device->suballoc_usc);
    pvr_bo_suballocator_fini(&device->suballoc_transfer);

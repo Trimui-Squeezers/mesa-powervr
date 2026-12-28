@@ -98,6 +98,75 @@ void pvr_csb_init(struct pvr_device *device,
       list_inithead(&csb->pvr_bo_list);
 }
 
+void pvr_csb_bo_cache_init(struct pvr_device *device)
+{
+   simple_mtx_init(&device->csb_bo_cache.mtx, mtx_plain);
+   list_inithead(&device->csb_bo_cache.bos);
+   device->csb_bo_cache.count = 0;
+}
+
+void pvr_csb_bo_cache_fini(struct pvr_device *device)
+{
+   list_for_each_entry_safe (struct pvr_bo,
+                             pvr_bo,
+                             &device->csb_bo_cache.bos,
+                             link) {
+      list_del(&pvr_bo->link);
+      pvr_bo_free(device, pvr_bo);
+   }
+
+   simple_mtx_destroy(&device->csb_bo_cache.mtx);
+}
+
+/**
+ * \brief Gets a buffer of #PVR_CMD_BUFFER_CSB_BO_SIZE for a control stream.
+ *
+ * Every job needs at least one, and creating one takes several system calls,
+ * so freed ones are kept. The contents are undefined.
+ */
+VkResult pvr_csb_bo_alloc(struct pvr_device *device,
+                          struct pvr_bo **const pvr_bo_out)
+{
+   struct pvr_bo *pvr_bo = NULL;
+
+   simple_mtx_lock(&device->csb_bo_cache.mtx);
+   if (device->csb_bo_cache.count) {
+      pvr_bo =
+         list_first_entry(&device->csb_bo_cache.bos, struct pvr_bo, link);
+      list_del(&pvr_bo->link);
+      device->csb_bo_cache.count--;
+   }
+   simple_mtx_unlock(&device->csb_bo_cache.mtx);
+
+   if (pvr_bo) {
+      *pvr_bo_out = pvr_bo;
+      return VK_SUCCESS;
+   }
+
+   return pvr_bo_alloc(device,
+                       device->heaps.general_heap,
+                       PVR_CMD_BUFFER_CSB_BO_SIZE,
+                       pvr_get_slc_cache_line_size(&device->pdevice->dev_info),
+                       PVR_BO_ALLOC_FLAG_CPU_MAPPED,
+                       pvr_bo_out);
+}
+
+static void pvr_csb_bo_free(struct pvr_device *device, struct pvr_bo *pvr_bo)
+{
+   bool cached = false;
+
+   simple_mtx_lock(&device->csb_bo_cache.mtx);
+   if (device->csb_bo_cache.count < PVR_CSB_BO_CACHE_MAX) {
+      list_add(&pvr_bo->link, &device->csb_bo_cache.bos);
+      device->csb_bo_cache.count++;
+      cached = true;
+   }
+   simple_mtx_unlock(&device->csb_bo_cache.mtx);
+
+   if (!cached)
+      pvr_bo_free(device, pvr_bo);
+}
+
 /**
  * \brief Frees the resources associated with the csb object.
  *
@@ -118,7 +187,7 @@ void pvr_csb_finish(struct pvr_csb *csb)
    } else {
       list_for_each_entry_safe (struct pvr_bo, pvr_bo, &csb->pvr_bo_list, link) {
          list_del(&pvr_bo->link);
-         pvr_bo_free(csb->device, pvr_bo);
+         pvr_csb_bo_free(csb->device, pvr_bo);
       }
    }
 

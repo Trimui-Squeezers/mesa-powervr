@@ -92,6 +92,13 @@ struct pvr_device {
    struct pvr_suballocator suballoc_usc;
    struct pvr_suballocator suballoc_vis_test;
 
+   /* Free buffers for control streams, see pvr_csb_bo_alloc(). */
+   struct {
+      simple_mtx_t mtx;
+      struct list_head bos;
+      uint32_t count;
+   } csb_bo_cache;
+
    struct {
       struct pvr_pds_upload pds;
       struct pvr_suballoc_bo *usc;

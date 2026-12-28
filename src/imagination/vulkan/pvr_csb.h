@@ -68,6 +68,11 @@
  */
 #define PVR_CMD_BUFFER_CSB_BO_SIZE 4096
 
+/**
+ * \brief Number of free csb buffer objects kept for reuse.
+ */
+#define PVR_CSB_BO_CACHE_MAX 64
+
 struct pvr_device;
 
 enum pvr_cmd_stream_type {
@@ -249,6 +254,11 @@ void pvr_csb_init(struct pvr_device *device,
                   enum pvr_cmd_stream_type stream_type,
                   struct pvr_csb *csb);
 void pvr_csb_finish(struct pvr_csb *csb);
+
+void pvr_csb_bo_cache_init(struct pvr_device *device);
+void pvr_csb_bo_cache_fini(struct pvr_device *device);
+VkResult pvr_csb_bo_alloc(struct pvr_device *device,
+                          struct pvr_bo **const pvr_bo_out);
 VkResult pvr_csb_bake(struct pvr_csb *csb, struct list_head *bo_list_out);
 
 #ifdef PVR_PER_ARCH
