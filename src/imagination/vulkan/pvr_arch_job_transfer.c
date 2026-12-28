@@ -6030,10 +6030,15 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
 {
    struct pvr_transfer_prep_data *prep_data = NULL;
    struct pvr_transfer_prep_data *prev_prep_data;
-   struct pvr_transfer_submit submit = { 0U };
+   struct pvr_transfer_submit submit;
    bool finished = false;
    uint32_t pass = 0U;
    VkResult result;
+
+   /* The prepares are big and cleared one by one below. Clearing all of them for
+    * every transfer takes enough memory bandwidth to slow down the GPU.
+    */
+   submit.prep_count = 0U;
 
    /* Transfer queue might decide to do a blit in multiple passes. When the
     * prepare doesn't set the finished flag this code will keep calling the
