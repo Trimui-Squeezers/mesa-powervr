@@ -63,9 +63,19 @@ typedef struct _pco_ra_ctx {
    pco_ref spill_inst_addr_comps[2];
    pco_ref spill_addr_comps[2];
    pco_ref spill_data;
+   pco_ref spill_offset;
    pco_ref spill_addr;
    pco_ref spill_addr_data;
+
+   /* Temps that spilled sources are loaded to. */
+   unsigned spill_load_base;
+   unsigned spill_loads;
 } pco_ra_ctx;
+
+/* Base address (2), address (2), data to store, offset. */
+#define PCO_RA_SPILL_FIXED_TEMPS 6U
+/* Number of different spilled values an instruction can read. */
+#define PCO_RA_SPILL_MAX_LOADS 4U
 
 /**
  * \brief Checks if a vec has ssa sources that are referenced more than once.
@@ -449,30 +459,124 @@ static void setup_spill_base(pco_shader *shader,
                pco_ref_null());
 }
 
+/** Emits the address calculation for a spilled value. */
+static void
+spill_address(pco_builder *b, unsigned spill_offset, const pco_ra_ctx *ctx)
+{
+   pco_movi32(b, ctx->spill_offset, pco_ref_imm32(spill_offset));
+   pco_imadd64(b,
+               ctx->spill_addr_comps[0],
+               ctx->spill_addr_comps[1],
+               ctx->spill_offset,
+               pco_4,
+               ctx->spill_inst_addr_comps[0],
+               ctx->spill_inst_addr_comps[1],
+               pco_ref_null());
+}
+
+/** Returns a mask of the temps for loads that an instruction already reads. */
+static unsigned spill_loads_used(pco_instr *instr, const pco_ra_ctx *ctx)
+{
+   unsigned used = 0;
+
+   pco_foreach_instr_src (psrc, instr) {
+      if (!pco_ref_is_temp(*psrc))
+         continue;
+
+      unsigned temp = pco_ref_get_temp(*psrc);
+      if (temp >= ctx->spill_load_base &&
+          temp < ctx->spill_load_base + ctx->spill_loads)
+         used |= BITFIELD_BIT(temp - ctx->spill_load_base);
+   }
+
+   return used;
+}
+
+/**
+ * \brief Finds the variables that can't be spilled (any more), as an
+ *        instruction has no temp left for them.
+ */
+static void
+spill_find_blocked(pco_func *func, const pco_ra_ctx *ctx, BITSET_WORD *blocked)
+{
+   pco_foreach_instr_in_func (instr, func) {
+      bool block_dests = false;
+      bool block_srcs = spill_loads_used(instr, ctx) ==
+                        BITFIELD_MASK(ctx->spill_loads);
+
+      pco_foreach_instr_dest (pdest, instr) {
+         block_dests |= pco_ref_is_temp(*pdest) &&
+                        pco_ref_get_temp(*pdest) ==
+                           pco_ref_get_temp(ctx->spill_data);
+      }
+
+      /* Temps may be accessed until the fence, which has to come first. */
+      pco_foreach_instr_src (psrc, instr) {
+         if (!pco_ref_is_drc(*psrc) || instr->op == PCO_OP_WDF)
+            continue;
+
+         pco_instr *next_instr = pco_next_instr(instr);
+         if (!next_instr || next_instr->op != PCO_OP_WDF)
+            block_dests = block_srcs = true;
+      }
+
+      if (block_dests) {
+         pco_foreach_instr_dest_ssa (pdest, instr) {
+            BITSET_SET(blocked, pdest->val);
+         }
+      }
+
+      if (block_srcs) {
+         pco_foreach_instr_src_ssa (psrc, instr) {
+            BITSET_SET(blocked, psrc->val);
+         }
+      }
+   }
+}
+
 static void spill(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
 {
    unsigned spill_offset = ctx->spilled_temps++;
 
-   pco_foreach_instr_in_func (instr, func) {
+   pco_foreach_instr_in_func_safe (instr, func) {
       pco_builder b = pco_builder_create(func, pco_cursor_before_instr(instr));
+      pco_ref load = pco_ref_null();
+
+      pco_foreach_instr_src_ssa (psrc, instr) {
+         if (psrc->val != spill_index)
+            continue;
+
+         if (pco_ref_is_null(load)) {
+            unsigned free_loads = BITFIELD_MASK(ctx->spill_loads) &
+                                  ~spill_loads_used(instr, ctx);
+            assert(free_loads);
+
+            load = pco_ref_hwreg(ctx->spill_load_base + ffs(free_loads) - 1,
+                                 PCO_REG_CLASS_TEMP);
+
+            spill_address(&b, spill_offset, ctx);
+            pco_ld(&b,
+                   load,
+                   pco_ref_drc(PCO_DRC_0),
+                   pco_ref_imm8(1),
+                   ctx->spill_addr,
+                   .mcu_cache_mode_ld = PCO_MCU_CACHE_MODE_LD_NORMAL);
+
+            pco_wdf(&b, pco_ref_drc(PCO_DRC_0));
+         }
+
+         pco_ref src = load;
+         pco_ref_xfer_mods(&src, psrc, false);
+         *psrc = src;
+      }
+
       pco_foreach_instr_dest_ssa (pdest, instr) {
          if (pdest->val != spill_index)
             continue;
 
-         pco_ref imm_off = pco_ref_imm32(spill_offset);
-         pco_movi32(&b, ctx->spill_data, imm_off);
-         pco_imadd64(&b,
-                     ctx->spill_addr_comps[0],
-                     ctx->spill_addr_comps[1],
-                     ctx->spill_data,
-                     pco_4,
-                     ctx->spill_inst_addr_comps[0],
-                     ctx->spill_inst_addr_comps[1],
-                     pco_ref_null());
-
-         /**/
-
-         *pdest = ctx->spill_data;
+         pco_ref dest = ctx->spill_data;
+         pco_ref_xfer_mods(&dest, pdest, false);
+         *pdest = dest;
 
          pco_instr *next_instr = pco_next_instr(instr);
          if (next_instr && next_instr->op == PCO_OP_WDF)
@@ -480,6 +584,10 @@ static void spill(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
          else
             b.cursor = pco_cursor_after_instr(instr);
 
+         /* Not before the instruction: the temps for the address are also used
+          * to load its sources.
+          */
+         spill_address(&b, spill_offset, ctx);
          pco_st32(&b,
                   ctx->spill_data,
                   pco_ref_drc(PCO_DRC_0),
@@ -492,42 +600,39 @@ static void spill(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
 
          break;
       }
+   }
+}
 
-      b.cursor = pco_cursor_before_instr(instr);
-      bool load_done = false;
-      pco_foreach_instr_src_ssa (pdest, instr) {
-         if (pdest->val != spill_index)
-            continue;
-
-         if (!load_done) {
-            pco_ref imm_off = pco_ref_imm32(spill_offset);
-            pco_movi32(&b, ctx->spill_data, imm_off);
-            pco_imadd64(&b,
-                        ctx->spill_addr_comps[0],
-                        ctx->spill_addr_comps[1],
-                        ctx->spill_data,
-                        pco_4,
-                        ctx->spill_inst_addr_comps[0],
-                        ctx->spill_inst_addr_comps[1],
-                        pco_ref_null());
-
-            pco_ld(&b,
-                   ctx->spill_data,
-                   pco_ref_drc(PCO_DRC_0),
-                   pco_ref_imm8(1),
-                   ctx->spill_addr,
-                   .mcu_cache_mode_ld = PCO_MCU_CACHE_MODE_LD_NORMAL);
-
-            pco_wdf(&b, pco_ref_drc(PCO_DRC_0));
-
-            load_done = true;
-         }
-
-         *pdest = ctx->spill_data;
-      }
+/** Returns the highest number of temps that are alive at once. */
+static unsigned max_pressure(const struct live_range *live_ranges,
+                             const unsigned *var_chans,
+                             unsigned num_vars,
+                             void *mem_ctx)
+{
+   unsigned num_points = 0;
+   for (unsigned u = 0; u < num_vars; ++u) {
+      if (live_ranges[u].start != ~0U)
+         num_points = MAX2(num_points, live_ranges[u].end + 1);
    }
 
-   pco_index(func->parent_shader, false);
+   int *changes = rzalloc_array(mem_ctx, int, num_points + 1);
+   for (unsigned u = 0; u < num_vars; ++u) {
+      if (live_ranges[u].start == ~0U ||
+          live_ranges[u].start >= live_ranges[u].end)
+         continue;
+
+      changes[live_ranges[u].start] += var_chans[u];
+      changes[live_ranges[u].end] -= var_chans[u];
+   }
+
+   int pressure = 0;
+   int highest = 0;
+   for (unsigned p = 0; p < num_points; ++p) {
+      pressure += changes[p];
+      highest = MAX2(highest, pressure);
+   }
+
+   return highest;
 }
 
 /** A variable to be placed in consecutive temps by the interval packer. */
@@ -1406,6 +1511,10 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    struct live_range *live_ranges =
       rzalloc_array_size(ra_regs, sizeof(*live_ranges), num_vars);
 
+   /* 0 for variables that are a part of another one. */
+   unsigned *var_chans =
+      rzalloc_array_size(ra_regs, sizeof(*var_chans), num_vars);
+
    for (unsigned u = 0; u < num_vars; ++u)
       live_ranges[u].start = ~0U;
 
@@ -1431,6 +1540,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          assert(ra_class);
 
          ra_set_node_class(ra_graph, dest.val, ra_class);
+         var_chans[dest.val] = chans;
       }
 
       pco_foreach_instr_src_ssa (psrc, instr) {
@@ -1461,6 +1571,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          assert(ra_class);
 
          ra_set_node_class(ra_graph, dest.val, ra_class);
+         var_chans[dest.val] = chans;
       }
 
       pco_foreach_instr_src_vreg (psrc, instr) {
@@ -1612,11 +1723,18 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 
          ctx->spill_data = pco_ref_hwreg(4, PCO_REG_CLASS_TEMP);
 
+         ctx->spill_offset = pco_ref_hwreg(5, PCO_REG_CLASS_TEMP);
+
          ctx->spill_addr = pco_ref_hwreg_vec(2, PCO_REG_CLASS_TEMP, 2);
          ctx->spill_addr_data = pco_ref_hwreg_vec(2, PCO_REG_CLASS_TEMP, 3);
 
-         ctx->allocable_temps -= 5;
-         ctx->temp_alloc_offset = 5;
+         ctx->spill_load_base = PCO_RA_SPILL_FIXED_TEMPS;
+         ctx->spill_loads =
+            CLAMP(ctx->allocable_temps / 8, 1, PCO_RA_SPILL_MAX_LOADS);
+
+         ctx->temp_alloc_offset = ctx->spill_load_base + ctx->spill_loads;
+         assert(ctx->allocable_temps > ctx->temp_alloc_offset);
+         ctx->allocable_temps -= ctx->temp_alloc_offset;
 
          setup_spill_base(func->parent_shader, ctx->spill_inst_addr_comps);
          ctx->state = PCO_RA_CTX_STATE_SPILLING;
@@ -1632,16 +1750,40 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          }
       }
 
-      for (unsigned u = 0; u < num_ssas; ++u)
-         ra_set_node_spill_cost(ra_graph, u, (float)uses[u]);
+      /* At least as many values have to be spilled as there are too many alive
+       * at once, so do that without allocating again after each of them.
+       */
+      unsigned num_spills =
+         max_pressure(live_ranges, var_chans, num_vars, ra_regs);
+      num_spills = num_spills > ctx->allocable_temps
+                      ? num_spills - ctx->allocable_temps
+                      : 1;
 
-      unsigned spill_index = ra_get_best_spill_node(ra_graph);
-      if (spill_index == ~0) {
-         fprintf(stderr, "FATAL: Failed to get best spill node.\n");
-         abort();
+      BITSET_WORD *blocked = BITSET_RZALLOC(ra_regs, num_ssas);
+      for (unsigned n = 0; n < num_spills; ++n) {
+         spill_find_blocked(func, ctx, blocked);
+
+         for (unsigned u = 0; u < num_ssas; ++u) {
+            ra_set_node_spill_cost(ra_graph,
+                                   u,
+                                   BITSET_TEST(blocked, u) ? 0.0f
+                                                           : (float)uses[u]);
+         }
+
+         unsigned spill_index = ra_get_best_spill_node(ra_graph);
+         if (spill_index == ~0) {
+            if (n > 0)
+               break;
+
+            fprintf(stderr, "FATAL: Failed to get best spill node.\n");
+            abort();
+         }
+
+         spill(spill_index, func, ctx);
+         BITSET_SET(blocked, spill_index);
       }
 
-      spill(spill_index, func, ctx);
+      pco_index(func->parent_shader, false);
 
       ralloc_free(ra_regs);
       return false;
@@ -1735,10 +1877,10 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                   } else {
                      dest = pco_ref_hwreg(temp_dest_base + offset,
                                           PCO_REG_CLASS_TEMP);
+                     dest = pco_ref_offset(dest, ctx->temp_alloc_offset);
                   }
 
                   dest = pco_ref_offset(dest, u);
-                  dest = pco_ref_offset(dest, ctx->temp_alloc_offset);
 
                   pco_ref src;
                   if (pco_ref_is_ssa(*psrc) || pco_ref_is_vreg(*psrc)) {
@@ -1748,13 +1890,13 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                                          PCO_REG_CLASS_VTXIN);
                      } else {
                         src = pco_ref_hwreg(temp_src_base, PCO_REG_CLASS_TEMP);
+                        src = pco_ref_offset(src, ctx->temp_alloc_offset);
                      }
                   } else {
                      src = pco_ref_chans(*psrc, 1);
                   }
 
                   src = pco_ref_offset(src, u);
-                  src = pco_ref_offset(src, ctx->temp_alloc_offset);
 
                   pco_ref_xfer_mods(&src, psrc, false);
 
@@ -1792,7 +1934,9 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                   }
                }
 
-               temps = MAX2(temps, temp_dest_base + offset + chans);
+               temps = MAX2(temps,
+                            temp_dest_base + offset + chans +
+                               ctx->temp_alloc_offset);
             }
 
             offset += pco_ref_get_chans(*psrc);
@@ -1870,7 +2014,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             pdest->val = val - ctx->allocable_temps;
             vtxins = MAX2(vtxins, dest_temps - ctx->allocable_temps);
          } else {
-            temps = MAX2(temps, dest_temps);
+            temps = MAX2(temps, dest_temps + ctx->temp_alloc_offset);
          }
       }
 
