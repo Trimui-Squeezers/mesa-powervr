@@ -63,9 +63,18 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
       PCO_PASS(remat, shader, pco_dce);
    }
 
+   bool itrsmp = false;
+   PCO_PASS(itrsmp, shader, pco_opt_itrsmp);
+   while (itrsmp) {
+      itrsmp = false;
+      PCO_PASS(itrsmp, shader, pco_dce);
+   }
+
    PCO_PASS(_, shader, pco_opt_pixout);
    PCO_PASS(_, shader, pco_fold_sat);
    PCO_PASS(_, shader, pco_pair_alu);
+
+   PCO_PASS(_, shader, pco_schedule_iterations);
 
    /* TODO: schedule after RA instead as e.g. vecs may no longer be the first
     * time a drc result is used.
@@ -75,6 +84,7 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
    PCO_PASS(_, shader, pco_ra);
    PCO_PASS(_, shader, pco_post_ra_legalize);
    PCO_PASS(_, shader, pco_post_ra_opt);
+   PCO_PASS(_, shader, pco_fence_ditrs);
    PCO_PASS(_, shader, pco_end);
    PCO_PASS(_, shader, pco_group_instrs);
 

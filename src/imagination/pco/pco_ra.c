@@ -123,6 +123,79 @@ typedef struct _pco_use {
    pco_ref *ref;
 } pco_use;
 
+/**
+ * Finds vectors that are consecutive components of another one and only used by
+ * texture samples. They can use the temps of the other one directly.
+ */
+static BITSET_WORD *find_slices(pco_func *func, void *mem_ctx)
+{
+   unsigned num_ssas = func->next_ssa;
+   BITSET_WORD *slices =
+      rzalloc_array_size(mem_ctx, sizeof(*slices), BITSET_WORDS(num_ssas));
+   pco_instr **comps = rzalloc_array_size(mem_ctx, sizeof(*comps), num_ssas);
+
+   pco_foreach_instr_in_func (instr, func) {
+      if (instr->op == PCO_OP_COMP)
+         comps[instr->dest[0].val] = instr;
+
+      if (instr->op != PCO_OP_VEC || !pco_ref_is_ssa(instr->dest[0]) ||
+          pco_instr_get_exec_cnd(instr) != PCO_EXEC_CND_E1_ZX)
+         continue;
+
+      pco_instr *first = NULL;
+      bool slice = true;
+      for (unsigned s = 0; s < instr->num_srcs && slice; ++s) {
+         pco_ref src = instr->src[s];
+         pco_instr *comp = pco_ref_is_ssa(src) && !pco_ref_has_mods_set(src)
+                              ? comps[src.val]
+                              : NULL;
+         if (!s)
+            first = comp;
+
+         slice = comp && comp->src[0].val == first->src[0].val &&
+                 pco_ref_get_imm(comp->src[1]) ==
+                    pco_ref_get_imm(first->src[1]) + s;
+      }
+
+      if (slice)
+         BITSET_SET(slices, instr->dest[0].val);
+   }
+
+   pco_foreach_instr_in_func (instr, func) {
+      if (instr->op == PCO_OP_SMP)
+         continue;
+
+      pco_foreach_instr_src_ssa (psrc, instr) {
+         BITSET_CLEAR(slices, psrc->val);
+      }
+   }
+
+   /* Slices of vectors that are assembled from others aren't handled. */
+   pco_foreach_instr_in_func (instr, func) {
+      if (instr->op != PCO_OP_VEC || !pco_ref_is_ssa(instr->dest[0]) ||
+          !BITSET_TEST(slices, instr->dest[0].val))
+         continue;
+
+      pco_ref parent = comps[instr->src[0].val]->src[0];
+      pco_foreach_instr_in_func (other, func) {
+         pco_foreach_instr_dest_ssa (pdest, other) {
+            if (pdest->val == parent.val && other->op != PCO_OP_DITRP)
+               BITSET_CLEAR(slices, instr->dest[0].val);
+         }
+
+         if (other->op != PCO_OP_VEC)
+            continue;
+
+         pco_foreach_instr_src_ssa (psrc, other) {
+            if (psrc->val == parent.val)
+               BITSET_CLEAR(slices, instr->dest[0].val);
+         }
+      }
+   }
+
+   return slices;
+}
+
 static bool preproc_vecs(pco_func *func)
 {
    bool progress = false;
@@ -487,6 +560,13 @@ struct pack_instr {
    uint8_t dest_cost;
 };
 
+/** Temps of an asynchronous write and what may still be accessing temps. */
+struct pack_async {
+   struct pack_ref dest;
+   unsigned dest_chans;
+   struct util_dynarray busy; /** struct pack_ref, with a size of 1. */
+};
+
 struct pack_ctx {
    unsigned num_nodes;
    struct pack_node *nodes;
@@ -496,11 +576,13 @@ struct pack_ctx {
    struct util_dynarray *temps; /** Live ranges placed in each temp. */
    unsigned num_instrs;
    struct pack_instr *instrs;
+   struct util_dynarray asyncs; /** struct pack_async */
 };
 
 #define PCO_RA_PACK_MAX_NODES 512
 #define PCO_RA_PACK_TRIES 256
 #define PCO_RA_PACK_MOVES 4096
+#define PCO_RA_PACK_FENCE_COST 48
 
 static inline bool ranges_overlap(struct live_range a, struct live_range b)
 {
@@ -674,6 +756,18 @@ static unsigned pack_cost(struct pack_ctx *pack)
          cost += instr->dest_cost;
    }
 
+   util_dynarray_foreach (&pack->asyncs, struct pack_async, async) {
+      unsigned dest = pack->regs[async->dest.var] + async->dest.offset;
+
+      util_dynarray_foreach (&async->busy, struct pack_ref, ref) {
+         unsigned temp = pack->regs[ref->var] + ref->offset;
+         if (temp >= dest && temp < dest + async->dest_chans) {
+            cost += PCO_RA_PACK_FENCE_COST;
+            break;
+         }
+      }
+   }
+
    return cost;
 }
 
@@ -785,6 +879,73 @@ resolve_ref(pco_ref *ref, unsigned *offset, struct hash_table_u64 *overrides)
    *offset = override ? override->offset : 0;
    if (override)
       *ref = override->ref;
+}
+
+/**
+ * Interpolation writes temps asynchronously. It needs an expensive fence if
+ * previous instructions could still be using them.
+ */
+static void pack_collect_asyncs(struct pack_ctx *pack,
+                                pco_func *func,
+                                struct hash_table_u64 *overrides,
+                                void *mem_ctx)
+{
+   unsigned num_ssas = func->next_ssa;
+
+   util_dynarray_init(&pack->asyncs, mem_ctx);
+
+   pco_foreach_instr_in_func (instr, func) {
+      if ((instr->op != PCO_OP_DITR && instr->op != PCO_OP_DITRP &&
+           instr->op != PCO_OP_ITRSMPP) ||
+          !pco_ref_is_ssa(instr->dest[0]))
+         continue;
+
+      pco_ref ref = instr->dest[0];
+      struct pack_async async = {
+         .dest_chans = pco_ref_get_chans(ref),
+      };
+      resolve_ref(&ref, &async.dest.offset, overrides);
+      async.dest.var = ref.val;
+      util_dynarray_init(&async.busy, mem_ctx);
+      bool alu = false;
+
+      pco_foreach_instr_in_func_from_rev (prev, instr) {
+         /* Waits are going to be moved down to the first use of a result, so
+          * expect a sample to be back when something else was calculated since.
+          */
+         if (prev->op == PCO_OP_FENCE ||
+             ((prev->op == PCO_OP_SMP || prev->op == PCO_OP_ITRSMPP) && alu))
+            break;
+
+         if (prev->op == PCO_OP_COMP)
+            continue;
+
+         alu |= prev->op != PCO_OP_SMP && prev->op != PCO_OP_WDF &&
+                prev->op != PCO_OP_DITR && prev->op != PCO_OP_DITRP &&
+                prev->op != PCO_OP_ITRSMPP &&
+                prev->op != PCO_OP_VEC;
+
+         for (unsigned i = 0; i < prev->num_dests + prev->num_srcs; ++i) {
+            ref = i < prev->num_dests ? prev->dest[i]
+                                      : prev->src[i - prev->num_dests];
+            unsigned chans = pco_ref_get_chans(ref);
+            unsigned offset = 0;
+            if (pco_ref_is_ssa(ref))
+               resolve_ref(&ref, &offset, overrides);
+            else if (pco_ref_is_vreg(ref))
+               ref.val += num_ssas;
+            else
+               continue;
+
+            for (unsigned c = 0; c < chans; ++c) {
+               struct pack_ref busy = { .var = ref.val, .offset = offset + c };
+               util_dynarray_append(&async.busy, busy);
+            }
+         }
+      }
+
+      util_dynarray_append(&pack->asyncs, async);
+   }
 }
 
 /**
@@ -1037,6 +1198,7 @@ static unsigned *pack_temps(pco_func *func,
    for (unsigned attempt = 0; attempt < PCO_RA_PACK_TRIES; ++attempt) {
       if (pack_try(&pack, attempt, &seed)) {
          pack_collect_instrs(&pack, func, overrides, num_vars, tmp_ctx);
+         pack_collect_asyncs(&pack, func, overrides, tmp_ctx);
          pack_improve(&pack, &seed);
          regs = pack.regs;
          break;
@@ -1103,10 +1265,13 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    BITSET_WORD *comps =
       rzalloc_array_size(ra_regs, sizeof(*comps), BITSET_WORDS(num_ssas));
 
+   BITSET_WORD *slices = find_slices(func, ra_regs);
+
    /* Overrides for vector coalescing. */
    struct hash_table_u64 *overrides = _mesa_hash_table_u64_create(ra_regs);
    pco_foreach_instr_in_func_rev (instr, func) {
-      if (instr->op != PCO_OP_VEC)
+      if (instr->op != PCO_OP_VEC ||
+          BITSET_TEST(slices, instr->dest[0].val))
          continue;
 
       /* Can't override vec ssa sources if they're referenced more than once. */
@@ -1155,6 +1320,16 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 
    /* Overrides for vector component uses. */
    pco_foreach_instr_in_func (instr, func) {
+      if (instr->op == PCO_OP_VEC &&
+          BITSET_TEST(slices, instr->dest[0].val)) {
+         /* The components have already been resolved to the other vector. */
+         _mesa_hash_table_u64_insert(
+            overrides,
+            instr->dest[0].val,
+            _mesa_hash_table_u64_search(overrides, instr->src[0].val));
+         continue;
+      }
+
       if (instr->op != PCO_OP_COMP)
          continue;
 
@@ -1387,7 +1562,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    }
 
    pco_foreach_instr_in_func_rev (vec, func) {
-      if (vec->op != PCO_OP_VEC)
+      if (vec->op != PCO_OP_VEC || BITSET_TEST(slices, vec->dest[0].val))
          continue;
 
       pco_foreach_instr_src_ssa (psrc, vec) {
@@ -1502,6 +1677,12 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       if (pco_should_print_shader(func->parent_shader) && PCO_DEBUG_PRINT(RA))
          pco_print_shader(func->parent_shader, stdout, "ra debug");
 #endif
+
+      if (instr->op == PCO_OP_VEC &&
+          BITSET_TEST(slices, instr->dest[0].val)) {
+         pco_instr_delete(instr);
+         continue;
+      }
 
       /* Insert movs for scalar components of super vecs. */
       if (instr->op == PCO_OP_VEC) {
@@ -1742,6 +1923,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
  */
 #define PCO_RA_TEMP_BLOCK_SIZE 8U
 #define PCO_RA_TEMPS_NO_WAITS 32U
+/* The 9th temp makes hardly any difference, but fences do. */
+#define PCO_RA_TEMPS_ITERATIONS 16U
 
 /** Whether instances have to wait for textures or memory. */
 static bool pco_ra_has_waits(pco_func *func)
@@ -1755,6 +1938,18 @@ static bool pco_ra_has_waits(pco_func *func)
          if (pco_ref_is_drc(*psrc))
             return true;
       }
+   }
+
+   return false;
+}
+
+/** Whether temps are written by iterations, which may need fences. */
+static bool pco_ra_has_iterations(pco_func *func)
+{
+   pco_foreach_instr_in_func (instr, func) {
+      if (instr->op == PCO_OP_DITR || instr->op == PCO_OP_DITRP ||
+          instr->op == PCO_OP_ITRSMPP)
+         return true;
    }
 
    return false;
@@ -1847,6 +2042,8 @@ bool pco_ra(pco_shader *shader)
          unsigned min_temps = pco_ra_max_chans(func);
          if (shader->stage == MESA_SHADER_FRAGMENT && !pco_ra_has_waits(func))
             min_temps = MAX2(min_temps, PCO_RA_TEMPS_NO_WAITS);
+         else if (pco_ra_has_iterations(func))
+            min_temps = MAX2(min_temps, PCO_RA_TEMPS_ITERATIONS);
 
          for (unsigned temps = MAX2(min_temps, 1);
               temps < opt_temps && ctx.state == PCO_RA_CTX_STATE_OPTIMAL;

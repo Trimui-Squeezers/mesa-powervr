@@ -77,6 +77,7 @@ enum pco_debug {
    PCO_DEBUG_NO_SOP = BITFIELD64_BIT(13),
    PCO_DEBUG_NO_POST_RA = BITFIELD64_BIT(14),
    PCO_DEBUG_NO_IMM_PUSH = BITFIELD64_BIT(15),
+   PCO_DEBUG_NO_ITRSMP = BITFIELD64_BIT(17),
 };
 
 extern uint64_t pco_debug;
@@ -1857,6 +1858,9 @@ bool pco_nir_pvi(nir_shader *shader, pco_vs_data *vs);
 bool pco_opt(pco_shader *shader);
 bool pco_ra(pco_shader *shader);
 bool pco_schedule(pco_shader *shader);
+bool pco_opt_itrsmp(pco_shader *shader);
+bool pco_schedule_iterations(pco_shader *shader);
+bool pco_fence_ditrs(pco_shader *shader);
 bool pco_shrink_vecs(pco_shader *shader);
 
 typedef enum {

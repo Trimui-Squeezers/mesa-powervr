@@ -76,6 +76,7 @@ static bool can_defer(pco_instr *instr)
    case PCO_OP_SMP:
    case PCO_OP_DITR:
    case PCO_OP_DITRP:
+   case PCO_OP_ITRSMPP:
       break;
 
    default:

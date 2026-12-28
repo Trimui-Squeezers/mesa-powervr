@@ -832,67 +832,122 @@ static bool try_legalize_large_hwreg_offsets(pco_instr *instr,
    return true;
 }
 
-/**
- * \brief Check whether a DITR/DITRP instruction requires a pre-fence.
- *
- * Reverse-iterates from the DITR/DITRP back to the previous fence pseudo-op
- * (or the start of the function) and returns true if any instruction in that
- * range uses a register that is also used by the DITR/DITRP destination.
- *
- * \param[in] instr DITR or DITRP PCO instr.
- * \return True if a pre-fence must be inserted before the DITR/DITRP.
- */
-static bool ditr_needs_pre_fence(pco_instr *instr)
+/** Whether a sample is always issued. */
+static inline bool is_sample(pco_instr *instr)
 {
-   pco_ref ditr_dest = instr->dest[0];
+   return (instr->op == PCO_OP_SMP || instr->op == PCO_OP_ITRSMPP) &&
+          pco_instr_get_exec_cnd(instr) == PCO_EXEC_CND_E1_ZX;
+}
 
-   pco_foreach_instr_in_func_from_rev (prev, instr) {
-      if (prev->op == PCO_OP_FENCE)
-         break;
+/** Whether an instruction accesses any of the given registers. */
+static bool accesses_regs(pco_instr *instr, pco_ref regs)
+{
+   pco_foreach_instr_dest (pdest, instr) {
+      if ((pco_ref_is_reg(*pdest) || pco_ref_is_idx_reg(*pdest)) &&
+          pco_refs_are_overlapping_regs(*pdest, regs))
+         return true;
+   }
 
-      pco_foreach_instr_dest (pprev_dest, prev) {
-         if (pco_ref_is_reg(*pprev_dest) || pco_ref_is_idx_reg(*pprev_dest))
-            if (pco_refs_are_overlapping_regs(*pprev_dest, ditr_dest))
-               return true;
-      }
-
-      pco_foreach_instr_src (pprev_src, prev) {
-         if (pco_ref_is_reg(*pprev_src) || pco_ref_is_idx_reg(*pprev_src))
-            if (pco_refs_are_overlapping_regs(*pprev_src, ditr_dest))
-               return true;
-      }
+   pco_foreach_instr_src (psrc, instr) {
+      if ((pco_ref_is_reg(*psrc) || pco_ref_is_idx_reg(*psrc)) &&
+          pco_refs_are_overlapping_regs(*psrc, regs))
+         return true;
    }
 
    return false;
 }
 
 /**
- * \brief Insert pseudo fences around DITR and DITRP instructions.
+ * \brief Makes sure that no previous instruction still uses the registers that
+ * a DITR/DITRP instruction is going to write.
  *
- * The pre-fence is only inserted when necessary and
- * ensures no registers are shared with the DITR/DITRP destination.
- * A post-fence is always inserted.
+ * Iteration doesn't wait for instructions in the pipeline. A fence does, but
+ * takes several instructions. Instructions are issued in order though, so once
+ * a texture sample has returned, everything issued before it has finished.
  *
- * \param[in,out] instr PCO instr.
+ * \param[in,out] instr DITR or DITRP PCO instr.
  * \return True if progress was made.
  */
-static bool try_legalize_ditr_fence(pco_instr *instr)
+static bool fence_ditr(pco_instr *instr)
 {
-   if (instr->op != PCO_OP_DITR && instr->op != PCO_OP_DITRP)
-      return false;
+   pco_ref wait_drc = pco_ref_null(); /** Of the first wait after prev. */
+   pco_ref smp_drc = pco_ref_null(); /** Of a sample still in flight. */
 
-   pco_builder b =
-      pco_builder_create(instr->parent_func, pco_cursor_after_instr(instr));
+   pco_foreach_instr_in_func_from_rev (prev, instr) {
+      if (prev->op == PCO_OP_FENCE)
+         return false;
 
-   if (PCO_DEBUG(DITR_FENCE))
-      pco_fence(&b);
+      if (prev->parent_block == instr->parent_block) {
+         if (prev->op == PCO_OP_WDF) {
+            wait_drc = prev->src[0];
+            continue;
+         }
 
-   if (ditr_needs_pre_fence(instr)) {
-      b.cursor = pco_cursor_before_instr(instr);
-      pco_fence(&b);
+         if (is_sample(prev)) {
+            if (pco_ref_is_drc(wait_drc) &&
+                pco_ref_get_drc(wait_drc) == pco_ref_get_drc(prev->src[0]))
+               return false;
+
+            smp_drc = prev->src[0];
+            /* Its own registers are covered by the wait for its result. */
+            if (!accesses_regs(prev, instr->dest[0]))
+               continue;
+         }
+      }
+
+      if (!accesses_regs(prev, instr->dest[0]))
+         continue;
+
+      pco_builder b =
+         pco_builder_create(instr->parent_func, pco_cursor_before_instr(instr));
+      if (pco_ref_is_drc(smp_drc))
+         pco_wdf(&b, smp_drc);
+      else
+         pco_fence(&b);
+
+      return true;
    }
 
-   return true;
+   return false;
+}
+
+/**
+ * \brief Inserts fences before DITR and DITRP instructions that need them.
+ *
+ * This depends on where waits are, so it has to run after they're final.
+ *
+ * \param[in,out] shader PCO shader.
+ * \return True if the pass made progress.
+ */
+bool pco_fence_ditrs(pco_shader *shader)
+{
+   bool progress = false;
+
+   assert(!shader->is_grouped);
+
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_instr_in_func_safe (instr, func) {
+         if (instr->op != PCO_OP_DITR && instr->op != PCO_OP_DITRP &&
+             instr->op != PCO_OP_ITRSMPP)
+            continue;
+
+         if (PCO_DEBUG(DITR_FENCE)) {
+            pco_builder b =
+               pco_builder_create(func, pco_cursor_after_instr(instr));
+            pco_fence(&b);
+            progress = true;
+         }
+
+         progress |= fence_ditr(instr);
+      }
+
+      pco_foreach_instr_in_func_safe (instr, func) {
+         if (instr->op == PCO_OP_FENCE)
+            progress |= legalize_fence(instr);
+      }
+   }
+
+   return progress;
 }
 
 /**
@@ -907,7 +962,6 @@ static bool try_legalize(pco_instr *instr)
    bool progress = false;
 
    progress |= try_legalize_large_hwreg_offsets(instr, info);
-   progress |= try_legalize_ditr_fence(instr);
 
    return progress;
 }
