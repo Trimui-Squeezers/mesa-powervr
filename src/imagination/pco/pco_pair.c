@@ -50,14 +50,17 @@ static inline bool is_plain_alu(pco_instr *instr)
           !pco_instr_get_atom(instr);
 }
 
-/** Registers that don't change while a shader runs. */
+/** Registers that don't change while a shader runs. Vertex inputs can only be
+ * reused for something else by register allocation, which comes later.
+ */
 static inline bool is_ro_reg(pco_ref ref)
 {
    if (!pco_ref_is_reg(ref))
       return false;
 
    enum pco_reg_class reg_class = pco_ref_get_reg_class(ref);
-   return reg_class == PCO_REG_CLASS_CONST || reg_class == PCO_REG_CLASS_SHARED;
+   return reg_class == PCO_REG_CLASS_CONST ||
+          reg_class == PCO_REG_CLASS_SHARED || reg_class == PCO_REG_CLASS_VTXIN;
 }
 
 static bool can_pair(pco_instr *instr)

@@ -297,9 +297,67 @@ static bool pair_copies(pco_func *func, pco_block *block)
    return progress;
 }
 
+static bool is_uvsw_write(pco_instr *instr)
+{
+   if (instr->op != PCO_OP_UVSW_WRITE ||
+       pco_instr_get_exec_cnd(instr) != PCO_EXEC_CND_E1_ZX ||
+       !pco_ref_is_reg(instr->src[0]) || pco_ref_has_mods_set(instr->src[0])) {
+      return false;
+   }
+
+   enum pco_reg_class reg_class = pco_ref_get_reg_class(instr->src[0]);
+   return reg_class == PCO_REG_CLASS_TEMP ||
+          reg_class == PCO_REG_CLASS_SHARED || reg_class == PCO_REG_CLASS_VTXIN;
+}
+
+/** Writes consecutive registers to consecutive vertex outputs in one go. */
+static bool merge_uvsw_writes(pco_func *func, pco_block *block)
+{
+   bool progress = false;
+
+   for (pco_instr *instr = pco_first_instr(block), *next; instr; instr = next) {
+      next = next_in_block(instr);
+      if (!is_uvsw_write(instr))
+         continue;
+
+      pco_ref src = instr->src[0];
+      unsigned count = MAX2(pco_instr_get_rpt(instr), 1);
+      unsigned merged = 0;
+
+      while (next && is_uvsw_write(next)) {
+         unsigned next_count = MAX2(pco_instr_get_rpt(next), 1);
+         if (count + next_count > 4 ||
+             pco_ref_get_reg_class(next->src[0]) != pco_ref_get_reg_class(src) ||
+             pco_ref_get_reg_index(next->src[0]) !=
+                pco_ref_get_reg_index(src) + count ||
+             pco_ref_get_imm(next->src[1]) !=
+                pco_ref_get_imm(instr->src[1]) + count) {
+            break;
+         }
+
+         pco_instr *del = next;
+         next = next_in_block(next);
+         pco_instr_delete(del);
+         count += next_count;
+         ++merged;
+      }
+
+      if (!merged)
+         continue;
+
+      instr->src[0] = pco_ref_hwreg_vec(pco_ref_get_reg_index(src),
+                                        pco_ref_get_reg_class(src),
+                                        count);
+      pco_instr_set_rpt(instr, count);
+      progress = true;
+   }
+
+   return progress;
+}
+
 /**
  * \brief Waits for texture and iteration results only when they are needed,
- * and pairs copies.
+ * pairs copies and merges vertex output writes.
  *
  * Waits are placed using the allocated registers, so they also cover registers
  * that got reused for something else.
@@ -318,6 +376,7 @@ bool pco_post_ra_opt(pco_shader *shader)
       pco_foreach_block_in_func (block, func) {
          progress |= pair_copies(func, block);
          progress |= defer_waits(func, block);
+         progress |= merge_uvsw_writes(func, block);
       }
    }
 

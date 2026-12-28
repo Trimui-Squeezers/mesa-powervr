@@ -315,11 +315,14 @@ static VkResult pvr_rt_tpc_data_init(struct pvr_device *device,
                                    &rt_dataset->tpc_size);
    tpc_size = ALIGN_POT(rt_dataset->tpc_size, ROGUE_TE_TPC_CACHE_LINE_SIZE);
 
+   /* Only the tiling engine uses the tail pointers, so they can stay in the
+    * system level cache.
+    */
    return pvr_bo_alloc(device,
                        device->heaps.general_heap,
                        tpc_size,
                        ROGUE_CR_TE_TPC_ADDR_BASE_ALIGNMENT,
-                       PVR_BO_ALLOC_FLAG_GPU_UNCACHED,
+                       0,
                        &rt_dataset->tpc_bo);
 }
 
