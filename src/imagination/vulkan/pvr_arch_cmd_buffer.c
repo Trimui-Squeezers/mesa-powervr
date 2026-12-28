@@ -2073,8 +2073,11 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
       job->run_frag = true;
    }
 
-   /* TODO: Enable pixel merging when it's safe to do. */
-   job->disable_pixel_merging = true;
+   /* Pixels of neighbouring triangles share shader tasks. Single sampled images
+    * are the same with and without it, including derivatives and flat inputs.
+    * TODO: Check multisampling and atomics (see the job submission).
+    */
+   job->disable_pixel_merging = job->samples > VK_SAMPLE_COUNT_1_BIT;
 
    return VK_SUCCESS;
 }
