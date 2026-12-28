@@ -75,6 +75,20 @@ lower_scmp = [
 
 lower_algebraic_late.extend(lower_scmp)
 
+# Comparisons with constants can be done together with a select, so use one
+# select for each of them instead of combining the results.
+split_select = []
+for op0, var0 in (('flt', 0), ('flt', 1), ('fge', 0), ('fge', 1)):
+   for op1, var1 in (('flt', 0), ('flt', 1), ('fge', 0), ('fge', 1)):
+      search0 = (op0, 'a', '#b') if var0 == 0 else (op0, '#b', 'a')
+      search1 = (op1, 'c', '#d') if var1 == 0 else (op1, '#d', 'c')
+      cmp0 = (op0, 'a', 'b') if var0 == 0 else (op0, 'b', 'a')
+      cmp1 = (op1, 'c', 'd') if var1 == 0 else (op1, 'd', 'c')
+      split_select.append((('bcsel@32', ('iand', search0, search1), 'e', 'f'),
+                           ('bcsel', cmp0, ('bcsel', cmp1, 'e', 'f'), 'f')))
+
+lower_algebraic_late.extend(split_select)
+
 # TODO: core-specific info.
 params=[]
 

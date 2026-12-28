@@ -3766,6 +3766,87 @@ trans_conv(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src)
                           .roundzero = roundzero);
 }
 
+/** Whether a constant can be subtracted without changing a comparison. */
+static inline bool can_subtract(double val)
+{
+   /* With smaller ones the difference could be a denormal. */
+   return isfinite(val) && fabs(val) >= 0x1p-100;
+}
+
+/**
+ * \brief Translates a select along with the comparison it depends on.
+ *
+ * \param[in,out] tctx Translation context.
+ * \param[in] alu The NIR select.
+ * \param[in] dest Instruction destination.
+ * \param[in] src1 Source for when the comparison is true.
+ * \param[in] src2 Source for when the comparison is false.
+ * \return The translated PCO instruction, or NULL if it can't be done.
+ */
+static pco_instr *trans_cmp_sel(trans_ctx *tctx,
+                                nir_alu_instr *alu,
+                                pco_ref dest,
+                                pco_ref src1,
+                                pco_ref src2)
+{
+   nir_alu_instr *cmp = nir_src_as_alu(alu->src[0].src);
+   if (!cmp || (cmp->op != nir_op_flt && cmp->op != nir_op_fge) ||
+       cmp->def.num_components != 1 || alu->def.num_components != 1 ||
+       alu->def.bit_size != 32 || nir_src_bit_size(cmp->src[0].src) != 32)
+      return NULL;
+
+   /* Otherwise the comparison is needed on its own anyway. */
+   nir_foreach_use_including_if (use, &cmp->def) {
+      if (nir_src_is_if(use))
+         return NULL;
+
+      nir_instr *parent = nir_src_use_instr(use);
+      if (parent->type != nir_instr_type_alu)
+         return NULL;
+
+      nir_alu_instr *user = nir_instr_as_alu(parent);
+      if (user->op != nir_op_bcsel || use != &user->src[0].src)
+         return NULL;
+   }
+
+   unsigned c = nir_src_is_const(cmp->src[0].src) ? 0 : 1;
+   if (!nir_src_is_const(cmp->src[c].src) ||
+       nir_src_is_const(cmp->src[!c].src))
+      return NULL;
+
+   double val =
+      nir_src_comp_as_float(cmp->src[c].src, cmp->src[c].swizzle[0]);
+   pco_ref var = pco_ref_nir_alu_src_t(cmp, !c, tctx);
+
+   /* Greater side minus the other one. */
+   bool gt = cmp->op == nir_op_flt;
+   bool var_greater = gt ? c == 0 : c == 1;
+   enum pco_tst_op_main tst_op_main = gt ? PCO_TST_OP_MAIN_GZERO
+                                         : PCO_TST_OP_MAIN_GEZERO;
+
+   if (val == 0.0 && var_greater) {
+      return pco_csel(&tctx->b,
+                      dest,
+                      var,
+                      src1,
+                      src2,
+                      .tst_op_main = tst_op_main,
+                      .tst_type_main = PCO_TST_TYPE_MAIN_F32);
+   }
+
+   if (!can_subtract(val))
+      return NULL;
+
+   pco_ref cst = pco_ref_nir_alu_src_t(cmp, c, tctx);
+   return pco_fadd_csel(&tctx->b,
+                        dest,
+                        pco_ref_neg(var_greater ? cst : var),
+                        var_greater ? var : cst,
+                        src1,
+                        src2,
+                        .tst_op_main = tst_op_main);
+}
+
 /**
  * \brief Translates a NIR alu instruction into PCO.
  *
@@ -4023,7 +4104,9 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       break;
 
    case nir_op_bcsel:
-      instr = pco_bcsel(&tctx->b, dest, src[0], src[1], src[2]);
+      instr = trans_cmp_sel(tctx, alu, dest, src[1], src[2]);
+      if (!instr)
+         instr = pco_bcsel(&tctx->b, dest, src[0], src[1], src[2]);
       break;
 
    case nir_op_fcsel:
