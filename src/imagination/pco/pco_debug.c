@@ -107,3 +107,13 @@ void pco_debug_init(void)
    static util_once_flag flag = UTIL_ONCE_FLAG_INIT;
    util_call_once(&flag, pco_debug_init_once);
 }
+
+/**
+ * \brief Returns whether debug options may change or print compiled shaders.
+ *
+ * Such shaders must neither be put into a cache nor be taken from it.
+ */
+bool pco_debug_changes_shaders(void)
+{
+   return pco_debug || pco_debug_print || (pco_skip_passes && *pco_skip_passes);
+}

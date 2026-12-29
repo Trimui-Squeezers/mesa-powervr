@@ -57,6 +57,8 @@ pco_data *pco_shader_data(pco_shader *shader);
 unsigned pco_shader_binary_size(pco_shader *shader);
 const void *pco_shader_binary_data(pco_shader *shader);
 
+bool pco_debug_changes_shaders(void);
+
 void pco_validate_shader(pco_shader *shader, const char *when);
 
 void pco_print_shader_stats(pco_shader *shader, FILE *fp);
