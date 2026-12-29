@@ -44,6 +44,7 @@ enum sop_mode {
    SOP_PACK, /** src */
    SOP_ADD, /** src + dst */
    SOP_MUL, /** src * dst */
+   SOP_SCREEN, /** src * (1 - dst) + dst */
    SOP_OVER, /** src + dst * (1 - src.a) */
    SOP_OVER_A2, /** As above, with src.a * src.a for the alpha channel. */
 };
@@ -337,6 +338,43 @@ match_mul(struct sop_ctx *ctx, pco_ref ref, unsigned chan, struct sop_src *src)
    return false;
 }
 
+/** Matches src * (1 - dst) + dst. */
+static bool match_screen(struct sop_ctx *ctx,
+                         pco_ref ref,
+                         unsigned chan,
+                         struct sop_src *src)
+{
+   ref = resolve(ctx, ref);
+   pco_instr *def = get_def(ctx, ref);
+   pco_instr *mul = NULL;
+   if (pco_ref_has_mods_set(ref) || !def)
+      return false;
+
+   if (is_fop(def, PCO_OP_FMAD, false) && no_mods(def)) {
+      if (is_dst_chan(ctx, def->src[2], chan))
+         mul = def;
+   } else if (is_fop(def, PCO_OP_FADD, false) && no_mods(def)) {
+      for (unsigned s = 0; s < 2 && !mul; ++s) {
+         if (is_dst_chan(ctx, def->src[s], chan))
+            mul = get_def(ctx, resolve(ctx, def->src[!s]));
+      }
+
+      if (!is_fop(mul, PCO_OP_FMUL, false) || !no_mods(mul))
+         return false;
+   }
+
+   if (!mul)
+      return false;
+
+   for (unsigned s = 0; s < 2; ++s) {
+      pco_ref x;
+      if (match_one_minus(ctx, mul->src[s], &x) && is_dst_chan(ctx, x, chan))
+         return get_src(ctx, mul->src[!s], src);
+   }
+
+   return false;
+}
+
 /** Falls back to the value as is, without folding a factor or clamp. */
 static bool make_plain(struct sop_src *src)
 {
@@ -456,14 +494,23 @@ static bool lower_pack(struct sop_ctx *ctx, pco_instr *mov, pco_instr *pck)
 
    ctx->dst_read = NULL;
 
+   /* The alpha channel can also stay as it is, e.g. when it isn't written. */
+   bool keep = is_dst_chan(ctx, chan[3], 3);
+   unsigned chans = keep ? 3 : 4;
+
    pco_ref alpha[4];
-   bool over = true, add = true, mul = true;
-   for (unsigned c = 0; c < 4 && over; ++c) {
+   bool over = true, screen = true, add = true, mul = true;
+   for (unsigned c = 0; c < chans && over; ++c) {
       over = match_over(ctx, chan[c], c, &src[c], &alpha[c]) &&
              pco_refs_are_equal(alpha[c], alpha[0], false);
    }
 
-   if (over) {
+   if (over && keep) {
+      if (is_usable(alpha[0]))
+         mode = SOP_OVER;
+      else
+         over = false;
+   } else if (over) {
       /* The alpha channel is limited to alpha or alpha^2 as its source. */
       struct sop_src *a = &src[3];
       bool plain = !pco_ref_is_null(a->ref) &&
@@ -487,24 +534,33 @@ static bool lower_pack(struct sop_ctx *ctx, pco_instr *mov, pco_instr *pck)
    }
 
    if (!over) {
-      for (unsigned c = 0; c < 4 && add; ++c)
+      for (unsigned c = 0; c < chans && screen; ++c)
+         screen = match_screen(ctx, chan[c], c, &src[c]);
+   }
+
+   if (!over && !screen) {
+      for (unsigned c = 0; c < chans && add; ++c)
          add = match_add(ctx, chan[c], c, &src[c]);
    }
 
-   if (!over && !add) {
-      for (unsigned c = 0; c < 4 && mul; ++c)
+   if (!over && !screen && !add) {
+      for (unsigned c = 0; c < chans && mul; ++c)
          mul = match_mul(ctx, chan[c], c, &src[c]);
    }
 
-   if (!over)
-      mode = add ? SOP_ADD : (mul ? SOP_MUL : SOP_PACK);
+   if (!over) {
+      mode = screen ? SOP_SCREEN
+                    : (add ? SOP_ADD : (mul ? SOP_MUL : SOP_PACK));
+   }
 
    if (mode == SOP_PACK) {
-      for (unsigned c = 0; c < 4; ++c) {
+      for (unsigned c = 0; c < chans; ++c) {
          if (!get_src(ctx, chan[c], &src[c]))
             return false;
       }
-   } else {
+   }
+
+   if (mode != SOP_PACK || keep) {
       /* The destination is now read at the end of the shader. */
       if (!ctx->dst_read || ctx->dst_read->parent_block != mov->parent_block)
          return false;
@@ -517,6 +573,10 @@ static bool lower_pack(struct sop_ctx *ctx, pco_instr *mov, pco_instr *pck)
          }
       }
    }
+
+   /* Unused, but has to be compatible with blue. */
+   if (keep)
+      src[3] = src[2];
 
    if (!unify(ctx, &src[0], &src[1]))
       return false;
@@ -559,23 +619,42 @@ static bool lower_pack(struct sop_ctx *ctx, pco_instr *mov, pco_instr *pck)
 
    pco_ref dst = ctx->dst;
    bool olchk = pco_instr_get_olchk(mov) ||
-                (mode != SOP_PACK && pco_instr_get_olchk(ctx->dst_read));
+                ((mode != SOP_PACK || keep) && pco_instr_get_olchk(ctx->dst_read));
 
    switch (mode) {
    case SOP_PACK:
-      pco_sop_u8_pack(&b, dst, pco_zero, rg, ba, .olchk = olchk);
+      if (keep)
+         pco_sop_u8_pack_keep(&b, dst, dst, rg, ba, .olchk = olchk);
+      else
+         pco_sop_u8_pack(&b, dst, pco_zero, rg, ba, .olchk = olchk);
       break;
 
    case SOP_ADD:
-      pco_sop_u8_add(&b, dst, dst, rg, ba, .olchk = olchk);
+      if (keep)
+         pco_sop_u8_add_keep(&b, dst, dst, rg, ba, .olchk = olchk);
+      else
+         pco_sop_u8_add(&b, dst, dst, rg, ba, .olchk = olchk);
       break;
 
    case SOP_MUL:
-      pco_sop_u8_mul(&b, dst, dst, rg, ba, .olchk = olchk);
+      if (keep)
+         pco_sop_u8_mul_keep(&b, dst, dst, rg, ba, .olchk = olchk);
+      else
+         pco_sop_u8_mul(&b, dst, dst, rg, ba, .olchk = olchk);
+      break;
+
+   case SOP_SCREEN:
+      if (keep)
+         pco_sop_u8_screen_keep(&b, dst, dst, rg, ba, .olchk = olchk);
+      else
+         pco_sop_u8_screen(&b, dst, dst, rg, ba, .olchk = olchk);
       break;
 
    case SOP_OVER:
-      pco_sop_u8_over(&b, dst, dst, rg, ba, .olchk = olchk);
+      if (keep)
+         pco_sop_u8_over_keep(&b, dst, dst, rg, ba, .olchk = olchk);
+      else
+         pco_sop_u8_over(&b, dst, dst, rg, ba, .olchk = olchk);
       break;
 
    case SOP_OVER_A2: {

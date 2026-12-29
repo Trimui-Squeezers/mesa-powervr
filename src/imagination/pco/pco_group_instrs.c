@@ -68,6 +68,12 @@ static inline bool is_sop(const pco_instr *instr)
    case PCO_OP_SOP_U8_OVER:
    case PCO_OP_SOP_U8_DSTA:
    case PCO_OP_SOP_U8_OVER_A2:
+   case PCO_OP_SOP_U8_PACK_KEEP:
+   case PCO_OP_SOP_U8_ADD_KEEP:
+   case PCO_OP_SOP_U8_MUL_KEEP:
+   case PCO_OP_SOP_U8_OVER_KEEP:
+   case PCO_OP_SOP_U8_SCREEN:
+   case PCO_OP_SOP_U8_SCREEN_KEEP:
       return true;
 
    default:

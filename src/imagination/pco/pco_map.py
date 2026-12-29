@@ -944,6 +944,12 @@ for op, isa_op in (
    (O_SOP_U8_OVER, I_SOP_U8_OVER),
    (O_SOP_U8_DSTA, I_SOP_U8_DSTA),
    (O_SOP_U8_OVER_A2, I_SOP_U8_OVER_A2),
+   (O_SOP_U8_PACK_KEEP, I_SOP_U8_PACK_KEEP),
+   (O_SOP_U8_ADD_KEEP, I_SOP_U8_ADD_KEEP),
+   (O_SOP_U8_MUL_KEEP, I_SOP_U8_MUL_KEEP),
+   (O_SOP_U8_OVER_KEEP, I_SOP_U8_OVER_KEEP),
+   (O_SOP_U8_SCREEN, I_SOP_U8_SCREEN),
+   (O_SOP_U8_SCREEN_KEEP, I_SOP_U8_SCREEN_KEEP),
 ):
    encode_map(op,
       encodings=[(isa_op, [])],
@@ -2027,6 +2033,12 @@ for op in (
    O_SOP_U8_OVER,
    O_SOP_U8_DSTA,
    O_SOP_U8_OVER_A2,
+   O_SOP_U8_PACK_KEEP,
+   O_SOP_U8_ADD_KEEP,
+   O_SOP_U8_MUL_KEEP,
+   O_SOP_U8_OVER_KEEP,
+   O_SOP_U8_SCREEN,
+   O_SOP_U8_SCREEN_KEEP,
 ):
    group_map(op,
       hdr=(I_IGRP_HDR_MAIN, [

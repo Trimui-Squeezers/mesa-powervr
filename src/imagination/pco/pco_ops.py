@@ -549,6 +549,12 @@ O_SOP_U8_MUL = hw_op('sop.u8.mul', OM_ALU, 1, 3)
 O_SOP_U8_OVER = hw_op('sop.u8.over', OM_ALU, 1, 3)
 O_SOP_U8_DSTA = hw_op('sop.u8.dsta', OM_ALU, 1, 3)
 O_SOP_U8_OVER_A2 = hw_op('sop.u8.over.a2', OM_ALU, 1, 3)
+O_SOP_U8_PACK_KEEP = hw_op('sop.u8.pack.keep', OM_ALU, 1, 3)
+O_SOP_U8_ADD_KEEP = hw_op('sop.u8.add.keep', OM_ALU, 1, 3)
+O_SOP_U8_MUL_KEEP = hw_op('sop.u8.mul.keep', OM_ALU, 1, 3)
+O_SOP_U8_OVER_KEEP = hw_op('sop.u8.over.keep', OM_ALU, 1, 3)
+O_SOP_U8_SCREEN = hw_op('sop.u8.screen', OM_ALU, 1, 3)
+O_SOP_U8_SCREEN_KEEP = hw_op('sop.u8.screen.keep', OM_ALU, 1, 3)
 
 # Pseudo-ops (unmapped).
 O_FNEG = pseudo_op('fneg', OM_ALU, 1, 1)

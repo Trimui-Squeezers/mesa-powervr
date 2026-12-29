@@ -1447,6 +1447,12 @@ I_SOP_U8_MUL = f16sop('sop_u8_mul', bytes.fromhex('943a4b7006c0a8b900000f777700'
 I_SOP_U8_OVER = f16sop('sop_u8_over', bytes.fromhex('9444b40f06c0a8490000873abb00')) # src + dst * (1 - src.a)
 I_SOP_U8_DSTA = f16sop('sop_u8_dsta', bytes.fromhex('9477477f06c0a8b900000f777700')) # dst.rgb, dst.a * (1 - src.a)
 I_SOP_U8_OVER_A2 = f16sop('sop_u8_over_a2', bytes.fromhex('9444440706c0a8490000073abb00')) # src.rgb + dst.rgb * (1 - src.a), src.a^2 + dst.a
+I_SOP_U8_PACK_KEEP = f16sop('sop_u8_pack_keep', bytes.fromhex('9477777f06c03a7b00000077b700')) # src.rgb, dst.a
+I_SOP_U8_ADD_KEEP = f16sop('sop_u8_add_keep', bytes.fromhex('9477770f06c0a8790000073abb00')) # src.rgb + dst.rgb, dst.a
+I_SOP_U8_MUL_KEEP = f16sop('sop_u8_mul_keep', bytes.fromhex('943a7b7806c0a8b900000f777700')) # src.rgb * dst.rgb, dst.a
+I_SOP_U8_OVER_KEEP = f16sop('sop_u8_over_keep', bytes.fromhex('9444b40f06c0a8790000873abb00')) # src.rgb + dst.rgb * (1 - src.a), dst.a
+I_SOP_U8_SCREEN = f16sop('sop_u8_screen', bytes.fromhex('943abb0f06c0a8490000873abb00')) # src + dst * (1 - src)
+I_SOP_U8_SCREEN_KEEP = f16sop('sop_u8_screen_keep', bytes.fromhex('943abb0f06c0a8790000873abb00')) # as above for rgb, dst.a
 
 # GCMP
 I_GCMP = bit_struct(
